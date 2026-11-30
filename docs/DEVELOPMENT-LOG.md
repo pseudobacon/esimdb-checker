@@ -5,6 +5,38 @@ the current-state snapshot is in [HANDOFF.md](HANDOFF.md).
 
 ---
 
+## 2026-11-30 — Performance and robustness pass
+
+A profile of the six-leg Asia itinerary showed most of the time going to work repeated per
+plan: the speed-cap regexes ran ~1.1M times and the subset-feasibility search made ~254k
+`_serves` calls. Recommendations are unchanged on the saved itineraries (JSON identical apart
+from timestamps); end-to-end time dropped from ~2.2s to ~1.2s.
+
+- **Per-plan memoization** in the engine: speed-cap signals and purchasability are computed
+  once per plan id (`_signals`, `_purchasable`).
+- **`_servable_scopes` is cached by plan shape** (covered legs, capacity, refill, period),
+  the only plan fields `_serves` reads, so identical bundles from different providers share
+  one answer. The "windowed plans" disclosure count is still per plan.
+- **`parse_folded`** parses each family/provider once instead of once per row.
+- **Contiguous-window frontier** (>10 legs) is now an O(n³) prefix DP, replacing the O(n⁵)
+  interval DP. Costs per purchase count matched the old version on 300 random trips, but
+  when two splits cost the same it may pick a different one. The exact partition DP walks
+  masks in numeric order (no sort) and bounds `k` by the subset size.
+- **Destination catalogs are fetched concurrently** (4 workers). Progress is still reported
+  in itinerary order, naming the destination being waited on.
+- **Bug fixes:** `load()` now clears the previous trip's catalogs, fetch status, manifests and
+  source URLs, so a reused engine cannot report a stale failure. HTTP no longer retries
+  non-retryable 4xx errors or sleeps after the last attempt. A missing `.meta.json` no longer
+  crashes the report (`KeyError: 'url'`), and a corrupt snapshot is refetched. Malformed FX
+  responses or cache files now fall back to "FX unavailable" instead of raising. Cached
+  snapshots are read once, not twice. `resolve_coverage` reuses one compiled resolver per `Geo`.
+- **Tests:** `tests/test_robustness.py` (14 tests). Each bug fix has a test that fails on
+  the pre-change code (verified by running it against the old `src/`). The speed-filter
+  cache is checked against the uncached rule, and the window frontier against a
+  brute-force enumeration of contiguous splits.
+
+---
+
 ## 2026-11-22 — The report had grown an audit trail; the answer went under it
 
 The default console output carried everything: diagnostics, the speed-cap status block,

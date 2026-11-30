@@ -77,16 +77,43 @@ def parse_folded(payload: dict[str, Any], source_slug: str) -> list[Plan]:
     elif isinstance(raw_prov, list):
         providers = {p.get("_id"): p for p in raw_prov if isinstance(p, dict)}
 
+    # Thousands of rows share a few hundred families and providers, so their attributes
+    # are parsed once here instead of once per row.
+    fam_attrs: dict[int, dict[str, Any]] = {}
+
+    def family_attrs(idx: int) -> dict[str, Any]:
+        attrs = fam_attrs.get(idx)
+        if attrs is None:
+            fam = (
+                families[idx]
+                if 0 <= idx < len(families) and isinstance(families[idx], dict)
+                else {}
+            )
+            prov_id = fam.get("provider")
+            prov = providers.get(prov_id, {}) if isinstance(prov_id, str) else {}
+            attrs = fam_attrs[idx] = {
+                "provider": html.unescape(str(prov.get("name") or "Unknown")),
+                "provider_slug": str(prov.get("slug") or ""),
+                "provider_popularity": _as_int(prov.get("popularity"), 0),
+                "speed_limit": _optional_num(fam.get("speedLimit")),
+                "reduced_speed": _optional_num(fam.get("reducedSpeed")),
+                "possible_throttling": bool(fam.get("possibleThrottling")),
+                "tethering": _optional_bool(fam.get("tethering")),
+                "has_5g": bool(fam.get("has5G")),
+                "is_low_latency": bool(fam.get("isLowLatency")),
+                "subscription": bool(fam.get("subscription")),
+                "subscription_period": fam.get("subscription_period"),
+                "networks": list(fam.get("networks") or []),
+                "has_ads": bool(fam.get("hasAds")),
+                "pay_as_you_go": bool(fam.get("payAsYouGo")),
+                "new_user_only": bool(fam.get("newUserOnly")),
+            }
+        return attrs
+
     result: list[Plan] = []
     for row in rows:
         if not isinstance(row, list) or len(row) < 7:
             continue
-        fam_idx = _as_int(row[0], -1)
-        fam = (
-            families[fam_idx]
-            if 0 <= fam_idx < len(families) and isinstance(families[fam_idx], dict)
-            else {}
-        )
         plan_id = row[1]
         # The payload carries HTML-escaped text ("Asia &amp; Europe 52 Countries");
         # unescape once here so every renderer, matcher and report sees clean text.
@@ -94,34 +121,18 @@ def parse_folded(payload: dict[str, Any], source_slug: str) -> list[Plan]:
         if not plan_id or not name:
             continue
 
-        prov_id = fam.get("provider")
-        prov = providers.get(prov_id, {}) if isinstance(prov_id, str) else {}
-
+        attrs = family_attrs(_as_int(row[0], -1))
         result.append(
             Plan(
                 id=str(plan_id),
                 name=name,
-                provider=html.unescape(str(prov.get("name") or "Unknown")),
-                provider_slug=str(prov.get("slug") or ""),
-                provider_popularity=_as_int(prov.get("popularity"), 0),
                 capacity_mb=_as_int(row[2], 0),
                 period_days=_as_int(row[3], 0),
                 prices=_prices(row),
                 data_cap_per=_data_cap(row),
-                speed_limit=_optional_num(fam.get("speedLimit")),
-                reduced_speed=_optional_num(fam.get("reducedSpeed")),
-                possible_throttling=bool(fam.get("possibleThrottling")),
-                tethering=_optional_bool(fam.get("tethering")),
-                has_5g=bool(fam.get("has5G")),
-                is_low_latency=bool(fam.get("isLowLatency")),
-                subscription=bool(fam.get("subscription")),
-                subscription_period=fam.get("subscription_period"),
-                networks=list(fam.get("networks") or []),
-                has_ads=bool(fam.get("hasAds")),
-                pay_as_you_go=bool(fam.get("payAsYouGo")),
-                new_user_only=bool(fam.get("newUserOnly")),
                 notes=_notes(row),
                 source_slug=source_slug,
+                **{**attrs, "networks": list(attrs["networks"])},
             )
         )
     return result

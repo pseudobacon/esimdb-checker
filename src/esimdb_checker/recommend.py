@@ -18,6 +18,7 @@ provider diversity is not used to override it.
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,10 @@ _MAX_PARTITION_LEGS = 10
 # not a roaming day - and it is what makes the recommendation move between 4 and 5 eSIMs on a
 # multi-country trip. Pass 0 to reproduce pre-2026-11 results.
 _DEFAULT_ACTIVATE_LEAD_DAYS = 1
+
+# Destination catalogs are independent GETs; fetching a few at once keeps a multi-country
+# --refresh from paying every round trip in series, without hammering the site.
+_FETCH_WORKERS = 4
 
 
 class RecommendationEngine:
@@ -80,7 +85,6 @@ class RecommendationEngine:
         self.geo: geo.Geo | None = None
         self.fx: Fx | None = None
         self.plans_by_slug: dict[str, list[Plan]] = {}
-        self.plan_ids_by_slug: dict[str, set[str]] = {}
         self.plan_by_id: dict[str, Plan] = {}
         self.plan_slugs: dict[str, set[str]] = {}
         # Multi-destination candidates are computed once and reused by _evaluate,
@@ -91,6 +95,14 @@ class RecommendationEngine:
         self._regional_windowed_plans = 0
         self._partition_search = "exact"
         self._transfer_bounds: dict[Leg, tuple[int, int]] = {}
+        # Per-plan filter verdicts, keyed by plan id. The speed check runs several regexes
+        # over the plan text and is asked about the same plan hundreds of thousands of
+        # times across candidate generation and diagnostics; the answer never changes.
+        self._signals_cache: dict[str, tuple[list[str], list[str]]] = {}
+        self._purchasable_cache: dict[str, bool] = {}
+        # Servable leg sets depend only on the covered legs and the plan's data/validity
+        # shape, which thousands of plans share; see `_servable_scopes`.
+        self._scope_cache: dict[tuple, list[frozenset]] = {}
         # Purchase policy: None keeps the historic behaviour of recommending the cheapest
         # strategy whatever it costs in eSIMs. max_purchases is a hard limit; fewer_sims
         # trades price for convenience, up to a tolerance in percent.
@@ -123,6 +135,13 @@ class RecommendationEngine:
         self._regional_scope_mode = "exhaustive"
         self._regional_windowed_plans = 0
         self._partition_search = "exact"
+        self._scope_cache = {}
+        # A reloaded engine starts from this trip's data only: stale catalogs would inflate
+        # the scan totals, and a stale fetch failure would be reported as this trip's.
+        self.plans_by_slug = {}
+        self.fetch_status = {}
+        self.manifests = {}
+        self.source_urls = []
         self.geo = geo.Geo.load(self.client, self.data_dir, self.use_cache)
         self.fx = fx_mod.fetch_fx(self.client, trip.currency, self.data_dir, self.use_cache)
         self.source_urls.extend([config.countries_endpoint(), config.regions_endpoint()])
@@ -164,22 +183,27 @@ class RecommendationEngine:
             names.setdefault(leg.country.slug, leg.country.name)
             for v in leg.via:
                 names.setdefault(v.slug, v.name)
-        for step, slug in enumerate(distinct_slugs, 1):
-            if progress is not None:
-                progress(step, len(distinct_slugs), names.get(slug, slug))
-            try:
-                plans, manifest = catalog.fetch_country_plans(
-                    self.client, slug, self.data_dir, self.use_cache
-                )
-                self.fetch_status[slug] = {"ok": True, "count": len(plans)}
-                self.manifests[config.plans_endpoint(slug)] = manifest
-            except Exception as exc:  # noqa: BLE001
-                plans = []
-                self.fetch_status[slug] = {"ok": False, "count": 0, "error": str(exc)}
-            self.plans_by_slug[slug] = plans
-            self.plan_ids_by_slug[slug] = {p.id for p in plans}
-            self.source_urls.append(config.plans_endpoint(slug))
-            self.source_urls.append(config.destination_page(slug))
+        # Fetch concurrently, but report and record in itinerary order: progress still
+        # names the destination being waited on, and results stay deterministic.
+        def fetch(slug: str):
+            return catalog.fetch_country_plans(self.client, slug, self.data_dir, self.use_cache)
+
+        workers = max(1, min(_FETCH_WORKERS, len(distinct_slugs)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [(slug, pool.submit(fetch, slug)) for slug in distinct_slugs]
+            for step, (slug, fut) in enumerate(futures, 1):
+                if progress is not None:
+                    progress(step, len(distinct_slugs), names.get(slug, slug))
+                try:
+                    plans, manifest = fut.result()
+                    self.fetch_status[slug] = {"ok": True, "count": len(plans)}
+                    self.manifests[config.plans_endpoint(slug)] = manifest
+                except Exception as exc:  # noqa: BLE001
+                    plans = []
+                    self.fetch_status[slug] = {"ok": False, "count": 0, "error": str(exc)}
+                self.plans_by_slug[slug] = plans
+                self.source_urls.append(config.plans_endpoint(slug))
+                self.source_urls.append(config.destination_page(slug))
 
         self.plan_by_id = {}
         self.plan_slugs = {}
@@ -199,21 +223,33 @@ class RecommendationEngine:
         # the plan active that day (the one serving the leg) must work there too.
         return all(v.slug in slugs for v in leg.via)
 
+    def _signals(self, plan: Plan) -> tuple[list[str], list[str]]:
+        """Memoized `filters.speed_cap_signals` (callers must not mutate the lists)."""
+        sig = self._signals_cache.get(plan.id)
+        if sig is None:
+            sig = self._signals_cache[plan.id] = filters.speed_cap_signals(plan)
+        return sig
+
     def _speed_ok(self, plan: Plan) -> bool:
         """Default: keep plans that throttle only after their allowance is spent - one
         that already meets the trip's data need cannot reach that throttle. See
         `filters.speed_cap_signals` for how the two classes are told apart."""
         if self.include_capped:
             return True
+        hard, after = self._signals(plan)
         if self.strict_speed_cap:
-            return not filters.speed_cap_reasons(plan)
-        return not filters.always_throttled(plan)
+            # Same verdict as `not speed_cap_reasons(plan)`: the reasons are non-empty
+            # exactly when there is hard or after-allowance evidence.
+            return not hard and not after
+        return not hard
 
     def _provider_ok(self, plan: Plan) -> bool:
         return self.provider is None or plan.provider.lower() == self.provider
 
     def _purchasable(self, plan: Plan) -> bool:
-        ok, _ = filters.purchasable(plan)
+        ok = self._purchasable_cache.get(plan.id)
+        if ok is None:
+            ok = self._purchasable_cache[plan.id] = filters.purchasable(plan)[0]
         return ok
 
     def _data_feasible(self, plan: Plan, legs: list[Leg], daily_target: float) -> bool:
@@ -389,6 +425,22 @@ class RecommendationEngine:
         already finds per leg. Above `_MAX_SUBSET_LEGS` legs the search is restricted
         to contiguous travel windows, which is disclosed in the report.
         """
+        n = len(covered)
+        # `_serves` reads only these plan fields, so plans that agree on them (the same
+        # 10 GB / 30 day bundle from a dozen providers) share one answer.
+        key = (covered, plan.capacity_mb, plan.data_cap_per, plan.period_days, daily_data_gb)
+        cached = self._scope_cache.get(key)
+        if cached is not None:
+            if n > _MAX_SUBSET_LEGS and not (len(cached) == 1 and len(cached[0]) == n):
+                self._regional_windowed_plans += 1
+            return cached
+        result = self._servable_scopes_uncached(plan, covered, daily_data_gb)
+        self._scope_cache[key] = result
+        return result
+
+    def _servable_scopes_uncached(
+        self, plan: Plan, covered: tuple[int, ...], daily_data_gb: float
+    ) -> list[frozenset]:
         if self._serves(plan, [self.leg_by_idx[i] for i in covered], daily_data_gb):
             return [frozenset(covered)]
         n = len(covered)
@@ -514,7 +566,9 @@ class RecommendationEngine:
         dp = [[inf] * (n + 1) for _ in range(size)]
         take = [[-1] * (n + 1) for _ in range(size)]
         dp[0][0] = 0.0
-        for mask in sorted(range(1, size), key=lambda m: bin(m).count("1")):
+        # Ascending numeric order is a valid DP order: `prev` is a strict subset of
+        # `mask`, hence numerically smaller, so it is always finished first.
+        for mask in range(1, size):
             low = mask & -mask
             rest = mask ^ low
             sub = rest
@@ -523,13 +577,15 @@ class RecommendationEngine:
                 cg = costs[group]
                 if cg < inf:
                     prev = mask ^ group
-                    for k in range(1, n + 1):
-                        pc = dp[prev][k - 1]
+                    dprev, dmask, tmask = dp[prev], dp[mask], take[mask]
+                    # prev splits into at most popcount(prev) groups.
+                    for k in range(1, bin(prev).count("1") + 2):
+                        pc = dprev[k - 1]
                         if pc == inf:
                             continue
                         nc = pc + cg
-                        if nc < dp[mask][k]:
-                            dp[mask][k], take[mask][k] = nc, group
+                        if nc < dmask[k]:
+                            dmask[k], tmask[k] = nc, group
                 if sub == 0:
                     break
                 sub = (sub - 1) & rest
@@ -572,39 +628,38 @@ class RecommendationEngine:
                     if (m & window) == window and cost < best_cost:
                         best_cost, best_plan = cost, plan
                 costs[window], plans[window] = best_cost, best_plan
-        dp = [[[inf] * (n + 1) for _ in range(n)] for _ in range(n)]
-        split: list[list[list[Any]]] = [[[None] * (n + 1) for _ in range(n)] for _ in range(n)]
-        for a in range(n):
-            if costs[wmask[a][a]] < inf:
-                dp[a][a][1] = costs[wmask[a][a]]
-        for length in range(2, n + 1):
-            for a in range(0, n - length + 1):
-                b = a + length - 1
-                if costs[wmask[a][b]] < inf:
-                    dp[a][b][1] = costs[wmask[a][b]]
-                for mid in range(a, b):
-                    for k1 in range(1, n):
-                        if dp[a][mid][k1] == inf:
-                            continue
-                        for k2 in range(1, n + 1 - k1):
-                            if dp[mid + 1][b][k2] == inf:
-                                continue
-                            k = k1 + k2
-                            nc = dp[a][mid][k1] + dp[mid + 1][b][k2]
-                            if nc < dp[a][b][k]:
-                                dp[a][b][k] = nc
-                                split[a][b][k] = (mid, k1, k2)
+        # Contiguous splits of a sequence: best[b][k] is the cheapest way to buy legs
+        # 0..b-1 in k windows, extended one window at a time. O(n^3), no interval table.
+        best = [[inf] * (n + 1) for _ in range(n + 1)]
+        back: list[list[int]] = [[-1] * (n + 1) for _ in range(n + 1)]
+        best[0][0] = 0.0
+        for b in range(1, n + 1):
+            for a in range(b):
+                c = costs[wmask[a][b - 1]]
+                if c == inf:
+                    continue
+                prev_row = best[a]
+                row, brow = best[b], back[b]
+                for k in range(1, a + 2):
+                    pc = prev_row[k - 1]
+                    if pc == inf:
+                        continue
+                    nc = pc + c
+                    if nc < row[k]:
+                        row[k], brow[k] = nc, a
         out: dict[int, list[tuple[int, Any]]] = {}
-
-        def collect(a: int, b: int, k: int) -> list[tuple[int, Any]]:
-            if k == 1:
-                return [(wmask[a][b], plans[wmask[a][b]])]
-            mid, k1, k2 = split[a][b][k]
-            return collect(a, mid, k1) + collect(mid + 1, b, k2)
-
         for k in range(1, n + 1):
-            if dp[0][n - 1][k] < inf:
-                out[k] = collect(0, n - 1, k)
+            if best[n][k] == inf:
+                continue
+            groups: list[tuple[int, Any]] = []
+            b, kk = n, k
+            while b > 0:
+                a = back[b][kk]
+                window = wmask[a][b - 1]
+                groups.append((window, plans[window]))
+                b, kk = a, kk - 1
+            groups.reverse()
+            out[k] = groups
         return out
 
     @staticmethod
@@ -831,7 +886,6 @@ class RecommendationEngine:
         off_provider = 0
         after_cap_admitted = 0
         after_cap_excluded_strict = 0
-        seen_throttled: set[str] = set()
         regional_near: list[dict[str, Any]] = []
         regional_near_total = 0
         for pid, plan in self.plan_by_id.items():
@@ -854,10 +908,10 @@ class RecommendationEngine:
                 # only the strict cap removed them.
                 data_total += 1
                 continue
-            hard, after = filters.speed_cap_signals(plan)
+            hard, after = self._signals(plan)
             if hard and not self.include_capped:
                 throttled_total += 1
-                if pid not in seen_throttled and len(excluded_always_throttled) < _DETAIL_CAP:
+                if len(excluded_always_throttled) < _DETAIL_CAP:
                     price, _ = plan.price_in(trip.currency, self.fx)
                     excluded_always_throttled.append(
                         {
@@ -866,10 +920,9 @@ class RecommendationEngine:
                             "provider": plan.provider,
                             "price": _round(price),
                             "currency": trip.currency,
-                            "reasons": hard,
+                            "reasons": list(hard),
                         }
                     )
-                    seen_throttled.add(pid)
                 continue
             elif after:
                 if self.strict_speed_cap:
