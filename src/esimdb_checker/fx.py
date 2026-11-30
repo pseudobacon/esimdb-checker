@@ -130,7 +130,8 @@ def _fresh(data_dir: Path, currency: str) -> Fx | None:
         return None
     try:
         fetched = datetime.fromisoformat(doc["fetched_at"])
-    except (KeyError, ValueError):
+        rate = float(doc["rate"])
+    except (KeyError, ValueError, TypeError):
         return None
     age_h = (datetime.now(timezone.utc) - fetched).total_seconds() / 3600.0
     if age_h > config.FX_STALE_AFTER_HOURS:
@@ -138,7 +139,7 @@ def _fresh(data_dir: Path, currency: str) -> Fx | None:
     return Fx(
         base="USD",
         currency=currency.upper(),
-        rate=float(doc["rate"]),
+        rate=rate,
         source=doc.get("source", "frankfurter (ECB)"),
         date=doc.get("date", "unknown"),
         available=True,
@@ -149,9 +150,12 @@ def _fresh(data_dir: Path, currency: str) -> Fx | None:
 def _fetch(client: httpx.Client, currency: str, data_dir: Path) -> Fx:
     url = config.fx_endpoint(currency)
     body = http.http_get(client, url)
-    doc = json.loads(body)
-    rate = float(doc["rates"][currency.upper()])
-    date = doc.get("date", "unknown")
+    try:
+        doc = json.loads(body)
+        rate = float(doc["rates"][currency.upper()])
+        date = doc.get("date", "unknown")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise http.FetchError(f"unexpected FX response from {url}: {exc}") from exc
     fx = Fx(
         base="USD",
         currency=currency.upper(),

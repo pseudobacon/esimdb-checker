@@ -3,7 +3,7 @@
 Compact snapshot. Design detail lives in [ARCHITECTURE.md](ARCHITECTURE.md); the dated
 history lives in [DEVELOPMENT-LOG.md](DEVELOPMENT-LOG.md).
 
-Snapshot date: **2026-11-22**.
+Snapshot date: **2026-11-30**.
 
 ## What this is
 
@@ -17,11 +17,23 @@ day counts, data need, validity and budget. Research only — it never buys or a
 | --- | --- |
 | Package | `esimdb-checker` 0.1.0, `src/` layout, Python 3.10+, console script `esimdb-checker` |
 | Runtime deps | `httpx`, `textual` — **no browser, no Playwright at runtime** |
-| Tests | **212 passing**, fully offline (respx-mocked API, Textual headless Pilot) |
+| Tests | **233 passing**, fully offline (respx-mocked API, Textual headless Pilot) |
 | Lint | `ruff check .` **clean, exit 0**. Pre-existing debt (174 findings at the baseline commit) swept in two passes — see DEVELOPMENT-LOG. |
 | Type check | none configured (`mypy` not installed, no config) |
 | CI | none |
 | Publishing | Published at `https://github.com/pseudobacon/esimdb-checker` — **public** (chosen deliberately), default branch `main`, `origin` points there |
+
+## Checks that were actually run (2026-11-30, performance pass)
+
+```
+uv run pytest -p no:cacheprovider             -> 233 passed in 89.95s
+uv run ruff check .                           -> All checks passed
+esimdb-checker recommend --itinerary asia-2026.itinerary.json --json
+     -> ~1.2 s wall (was ~2.2 s); JSON identical to the pre-change run apart from
+        generated_at and the FX cache note
+tests/test_robustness.py against the pre-change src/ -> 10 of its 14 tests fail (one per
+     fixed bug); the frontier/ordering tests pass on both, as they should
+```
 
 ## Checks that were actually run (2026-11-22, re-run after review)
 
@@ -141,12 +153,32 @@ assumptions test was re-pointed at the JSON-side data (`test_expanded_row_assump
 `tests/test_wizard_tui.py` gained two results-flow tests driving the real app headlessly
 (ladder → detail → back → exit, with a small real `Report` fixture).
 
+## Performance and robustness pass — completed 2026-11-30
+
+Profiled a real run and removed repeated per-plan work. The details and their reasons are in
+DEVELOPMENT-LOG (2026-11-30). What a successor needs to know:
+
+- **Engine memo caches** (`_signals_cache`, `_purchasable_cache` keyed by plan id;
+  `_scope_cache` keyed by covered legs + capacity + refill + period + daily need) assume the
+  engine's flags do not change after construction. `load()` clears per-trip state; keep it
+  that way if you add any. If `_serves` starts reading another plan field, add it to the
+  `_scope_cache` key.
+- **Concurrent fetch** in `load()` (`_FETCH_WORKERS = 4`) shares one `httpx.Client` across
+  threads (safe for sync httpx). Progress and `plans_by_slug` stay in itinerary order.
+- **`_window_frontier`** (>10 legs) is a prefix DP; `test_window_frontier_matches_brute_force`
+  guards it. When two splits cost the same, it may pick a different one than the old
+  interval DP did.
+- `http_get` raises `FetchError` at once on non-retryable 4xx; 429/5xx/transport errors retry.
+
 ## Where things live
 
 - `src/esimdb_checker/cli.py` — argparse surface; `recommend`, `recommend-wizard`, `plans`,
   `countries`, `resolve`, `fetch`. Shared engine flags in `_add_engine_args`.
 - `recommend.py` — acquisition, candidate generation, the purchase-count frontier
-  (`_cover_costs` → `_partition_frontier`), policies (`_choose`), diagnostics, totals.
+  (`_base_cover_costs` → `_dense_cover` → `_partition_frontier`, or `_window_frontier`
+  above 10 legs), policies (`_choose`), diagnostics, totals.
+- `http.py` / `snapshots.py` / `fx.py` — fetch with retry policy, snapshot cache
+  (`load_cached_json`), FX with cache; all three degrade instead of crashing on damaged input.
 - `filters.py` — `speed_cap_signals` (always-throttled vs after-allowance), `purchasable`,
   `meets_data_need_for_days`.
 - `wizard.py` — Textual TUI + `--plain` fallback; both build the same `Trip`.

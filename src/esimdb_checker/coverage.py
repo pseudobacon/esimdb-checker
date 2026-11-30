@@ -84,6 +84,7 @@ class CoverageResolver:
             region_tokens[alias] = slug
         self._region_map: dict[str, str] = region_tokens
         self._region_re = _word_re(region_tokens)
+        self._name_by_code = {c.code: c.name for c in geo.countries}
 
     def _countries_in(self, low: str) -> set[str]:
         codes = set()
@@ -171,7 +172,7 @@ class CoverageResolver:
 
     def _country_names(self, codes: set[str], prefix: str = "") -> str:
         names = []
-        by_code = {c.code: c.name for c in self.geo.countries}
+        by_code = self._name_by_code
         for code in sorted(codes):
             names.append(by_code.get(code, code))
         if not names:
@@ -184,4 +185,10 @@ def _pretty(slug: str) -> str:
 
 
 def resolve_coverage(name: str, geo: Geo) -> Coverage:
-    return CoverageResolver(geo).resolve(name)
+    # Building a resolver compiles one regex over every country and region name, so
+    # it is built once per Geo rather than once per plan name.
+    resolver = getattr(geo, "_coverage_resolver", None)
+    if resolver is None:
+        resolver = CoverageResolver(geo)
+        geo._coverage_resolver = resolver
+    return resolver.resolve(name)
