@@ -34,17 +34,20 @@ def http_get(client: httpx.Client, url: str) -> bytes:
     """GET with bounded retries/backoff on transient errors."""
     last_exc: Exception | None = None
     for attempt in range(config.RETRIES):
+        if attempt:
+            time.sleep(config.RETRY_BACKOFF_FACTOR ** (attempt - 1))
         try:
             resp = client.get(url)
-            if resp.status_code in config.RETRY_STATUS_CODES:
-                last_exc = FetchError(f"{resp.status_code} from {url}")
-                time.sleep(config.RETRY_BACKOFF_FACTOR ** attempt)
-                continue
-            resp.raise_for_status()
-            return resp.content
-        except httpx.HTTPError as exc:  # network / status error
+        except httpx.TransportError as exc:  # network error: worth another try
             last_exc = exc
-            time.sleep(config.RETRY_BACKOFF_FACTOR ** attempt)
+            continue
+        if resp.status_code in config.RETRY_STATUS_CODES:
+            last_exc = FetchError(f"{resp.status_code} from {url}")
+            continue
+        if resp.is_error:
+            # A 404/403 will not change on retry; fail now instead of sleeping first.
+            raise FetchError(f"{resp.status_code} from {url}")
+        return resp.content
     raise FetchError(f"Failed to fetch {url} after {config.RETRIES} attempts: {last_exc}")
 
 
@@ -60,9 +63,9 @@ def fetch_json(
     so a report can cite exactly what it used.
     """
     if use_cache:
-        cached = snapshots.read_cache(data_dir, url)
-        if cached is not None:
-            data, meta = snapshots.load_json(data_dir, url)
+        loaded = snapshots.load_cached_json(data_dir, url)
+        if loaded is not None:
+            data, meta = loaded
             meta.setdefault("source", "cache")
             return data, meta
 

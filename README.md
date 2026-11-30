@@ -457,13 +457,15 @@ stderr). The fields added for the ladder and for `--show-purchases`:
 ## Testing
 
 ```bash
-uv run pytest                 # 212 offline tests (mocked API + headless TUI), no network
+uv run pytest                 # 233 offline tests (mocked API + headless TUI), no network
 uv run ruff check .           # lint - clean, exit 0
 ```
 
 The suite runs offline: `respx` mocks the observed API with synthetic folded payloads,
 covering parsing, country/region resolution, the itinerary/stop model, speed-cap detection,
-the three strategy families (dedup, validity, budget, provider filter), and the CLI. No test
+the three strategy families (dedup, validity, budget, provider filter), and the CLI.
+`tests/test_robustness.py` pins the fetch/cache failure paths (retry policy, a damaged
+snapshot or FX cache, engine reuse) and checks the long-trip search against brute force. No test
 touches esimdb.com, and no personal itinerary is needed. The
 wizard is covered twice: `tests/test_wizard.py` drives the plain front-end with scripted
 input, `tests/test_wizard_tui.py` drives the real Textual app through `App.run_test`
@@ -586,3 +588,10 @@ byte size). Each report records the exact snapshot paths, hashes, and fetch time
 used, so a recommendation can be reproduced offline from the captured data (rerun with
 `--refresh` to refresh). The FX rate is cached for 12 hours and is also cited in the
 report.
+
+Destination catalogs are fetched a few at a time (4 concurrent requests), and progress is
+still reported in itinerary order. Rate limits and server errors (429/5xx) and network
+failures are retried with back-off, while a 403/404 fails at once. A truncated or corrupt
+snapshot is refetched rather than failing the run. A malformed FX response or cache file
+leaves the rate unavailable, so cross-currency plans are marked not price-comparable
+instead of crashing the run.

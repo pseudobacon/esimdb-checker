@@ -49,4 +49,16 @@ def load_json(data_dir: Path, url: str) -> tuple[Any, dict[str, Any]]:
     body_path, meta_path = snapshot_paths(data_dir, url)
     data = json.loads(body_path.read_text(encoding="utf-8"))
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    # The report keys its snapshot manifest by this; a lost .meta.json must not crash it.
+    meta.setdefault("url", url)
     return data, meta
+
+
+def load_cached_json(data_dir: Path, url: str) -> tuple[Any, dict[str, Any]] | None:
+    """`load_json` if a snapshot exists, else None (one read, no separate probe)."""
+    try:
+        return load_json(data_dir, url)
+    except FileNotFoundError:
+        return None
+    except (ValueError, UnicodeDecodeError):
+        return None  # truncated/corrupt snapshot: refetch rather than fail the run
