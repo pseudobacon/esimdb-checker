@@ -104,6 +104,7 @@ def build_plan_entry(
     possible_throttling: bool = False,
     notes: str | None = None,
     has5g: bool = False,
+    pay_as_you_go: bool = False,
 ) -> dict:
     fam = {
         "provider": provider["id"],
@@ -117,7 +118,7 @@ def build_plan_entry(
         "subscription_period": None,
         "networks": [],
         "hasAds": False,
-        "payAsYouGo": False,
+        "payAsYouGo": pay_as_you_go,
         "newUserOnly": False,
     }
     row = [None, plan_id, capacity_mb, period_days, prices, None, name]

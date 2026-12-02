@@ -102,7 +102,8 @@ class Plan:
         # Interpret the raw capacity exactly once, here: every consumer (labels,
         # both feasibility gates, JSON provenance) then reads the same result.
         self._capacity = units.interpret_capacity(
-            self.capacity_mb, self.name, self.data_cap_per
+            self.capacity_mb, self.name, self.data_cap_per,
+            provider_slug=self.provider_slug, period_days=self.period_days,
         )
 
     # ---- derived values ---------------------------------------------------
@@ -123,8 +124,9 @@ class Plan:
     @property
     def unit_basis(self) -> str:
         """Which precedence tier won: explicit (title states it), inferred
-        (documented magnitude fallback), unverified (ambiguous, kept raw),
-        or unlimited."""
+        (documented magnitude fallback), researched (provider listing states
+        it for this exact plan), unverified (ambiguous, kept raw), or
+        unlimited."""
         return self._capacity.basis
 
     @property
