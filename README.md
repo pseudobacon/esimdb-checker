@@ -10,7 +10,9 @@ it never buys, activates, or modifies anything on the site.
 
 ## How it gets data (important)
 
-`esimdb.com` is a Nuxt app whose DOM is virtualized (only ~600 rows ever render, in an
+`esimdb.com` is a **comparison site**: it lists data plans and links to the providers who
+actually sell them — this tool reads those listings, it does not transact with anyone. The
+site is a Nuxt app whose DOM is virtualized (only ~600 rows ever render, in an
 order that is **not** a complete catalog). Following the task guidance, this tool does
 **not** scrape the DOM. Instead it calls the **observed client JSON API** that the site
 fetches during a normal page load:
@@ -137,10 +139,10 @@ esimdb-checker fetch "https://esimdb.com/api/client/countries"
 | Option | Meaning | Default |
 | --- | --- | --- |
 | `destinations` (positional, 0–1) | single destination (name/code/slug), used with `--days` | — |
-| `--stop 'Country N'` | one itinerary leg; repeat for multiple (`''` = transfer leg, `'N +T'` = T uncharged transfer days, `'+T via Country'` = layover country on the flying day — see below) | — |
+| `--stop 'Country N'` | one itinerary leg; repeat for multiple (`''` = transfer leg, `'N +T'` = T flying days (charged at `--transfer-data`, so 0 by default), `'+T via Country'` = layover country on the flying day — see below) | — |
 | `--itinerary FILE` | load a saved itinerary (from the wizard) instead of `--stop` | — |
 | `--days` | length of the single positional destination | — |
-| `--daily-data` | expected data per destination day, in GB | `1.5` |
+| `--daily-data` | expected data per destination day, in GB (an `--itinerary` file's own value wins unless you pass this) | `1.5` |
 | `--currency` | currency for prices, ranking, budget, and totals | `EUR` |
 | `--budget` | optional total-trip budget | none |
 | `--budget-currency` | currency `--budget` is expressed in (converted for comparison) | the trip's own currency |
@@ -392,6 +394,70 @@ such options are rejected rather than quietly under-covered.
 # one flying day before Thailand, charged at half: 'Thailand 5 +1' --transfer-data 0.5
 esimdb-checker recommend --itinerary trip.json --transfer-data 0.5
 ```
+
+**How the required data is calculated.** The requirement is computed **per leg**, exactly, and
+never as "trip days × daily rate". Each leg is its charged days plus its flying days at the
+transfer fraction:
+
+```
+required_gb(leg) = (days + transfer_days × transfer_data) × daily_data_gb
+trip required    = the sum over legs
+```
+
+Read the itinerary table with that formula and every number follows:
+
+| Column | Meaning |
+| --- | --- |
+| **Days** | charged days in the country — the `N` in `--stop 'Country N'` |
+| **Travel days** | the calendar slots the stay occupies, arrival → departure. The leg's **flying day sits immediately before this range**, so it is a real slot in the trip but is not inside the leg's own span |
+| **Required data** | `(days + transfer_days × transfer_data) × daily_data_gb` for that leg |
+
+A four-leg Asia trip at `--daily-data 1 --transfer-data 0.5` (one flying day per leg):
+
+```
+Indonesia   (14 + 1×0.5) × 1.0 = 14.5 GB      Thailand   (5 + 1×0.5) × 1.0 = 5.5 GB
+China       ( 6 + 1×0.5) × 1.0 =  6.5 GB      Taiwan     ( 1 + 1×0.5) × 1.0 = 1.5 GB
+                                              TOTAL 26 charged days + 4 half-days = 28 GB
+```
+
+The **TOTAL row counts charged days** (26) but its data column includes the half-days, which is
+why the total is 28 GB and not 26. It is also not 39 GB (`26 × 1.5`): that trip's saved file
+asks for **1.0** GB/day, and at 1.5 GB/day the four flying days would each cost 0.75 GB, making
+it **42 GB**, not 39.
+
+**A saved itinerary file's `daily_data_gb` and `transfer_data` win over the command line.**
+`--daily-data` and `--transfer-data` default to *unset* rather than to 1.5/0, so running
+`--itinerary trip.json` cannot silently re-price the trip you saved. Passing either flag
+explicitly does override the file — that is the way to re-check the same trip at a different
+appetite (`--itinerary trip.json --daily-data 2`). Every input is echoed in the report, so a
+surprising total can always be checked against the formula.
+
+A **layover (`via`) never adds data or days** — it only constrains which plans may serve the leg.
+
+**Data units.** esimdb.com is a comparison site: it does not sell plans, it links to the providers
+who do. Providers quote their GB allowances using the **provider convention, 1 GB = 1024 MB**. The
+API gives each plan a raw number (`capacity_mb`) but **no explicit unit flag**, and its encoding is
+not guaranteed (a "30 GB" plan usually arrives as `capacity_mb: 30000`, but some listings store the
+bare figure, `30`). So the number alone does not decide the unit — a magnitude-only rule ("1500
+generally means 1.5 GB") would silently read a "1500 MB" package as 1536 MB. Instead the tool
+resolves the unit by precedence, in `src/esimdb_checker/units.py`:
+
+1. **Explicit source unit** — a structured unit field, if a future payload exposes one.
+2. **The title's stated allowance** — the plan name is the listing's display string ("30 GB",
+   "1.5GB", "500 MB", "1 GB/day") and, when it states a quantity, is authoritative. The raw
+   `capacity_mb` is preserved and cross-checked; a mismatch is flagged, not silently resolved.
+3. **A conservative fallback** — only when the title carries no quantity: below 1000 is read as MB,
+   a whole multiple of 1000 as GB, and anything else (e.g. a bare `1500`) is **genuinely ambiguous** —
+   it is kept raw, marked unverified, and excluded from the recommendation rather than guessed.
+
+Whatever the unit, the normalized allowance is provider-convention MB with exact decimal arithmetic
+and both feasibility gates go through it: a "30 GB" plan is evaluated as **30720 MB**, a "1500 MB"
+package as **1500 MB** (never 1536), and a 1.5 GB/day requirement as **1536 MB/day**. Reports show
+the provider-advertised allowance exactly as listed ("30 GB", "1500 MB"), so "28 GB needed" against
+a plan sold as "30 GB" is a like-for-like comparison with 2 GB (2048 MB) to spare. The JSON output
+records, per plan, the raw value, the resolved unit, how it was resolved (`explicit` / `inferred` /
+`unverified`), its confidence, and the normalized allowance. This is an assumption about the units
+providers advertise, not a guarantee of what a carrier bills or what your device can use.
 
 `--budget` is read in the trip's own currency — for `--itinerary`, the currency saved in the
 file, not the `--currency` default — so `--budget 20` against a GBP itinerary means £20. Pass
