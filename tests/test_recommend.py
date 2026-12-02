@@ -452,13 +452,18 @@ def test_a_plan_ending_before_a_charged_tail_day_is_infeasible(tmp_path):
 def test_transfer_data_charges_the_pool_not_just_the_header(tmp_path):
     """The half-day must come out of the serving plan's allowance."""
     stops = [(ES, 4, 1)]   # 4 GB + 0.5 GB flying day = 4.5 GB needed
-    tight = entry("es-tight", A, "Spain 4.5GB/30Days", 4500, 30, 5.0)   # 4.39 GB: short by a hair
+    # Advertised 4 GB (raw 4000 MB) delivers 4096 MB under the provider
+    # convention: exactly the 4 charged days, 0.5 GB short once the flying day
+    # is charged. (This fixture once used 4,500 MB with a "4.39 GB, short by a
+    # hair" comment that presupposed capacity/1024; the boundary cases live in
+    # tests/test_data_units.py.)
+    tight = entry("es-tight", A, "Spain 4GB/30Days", 4000, 30, 5.0)
     roomy = entry("es-roomy", A, "Spain 10GB/30Days", 10000, 30, 9.0)
     payload = [("spain", build_plans_payload([tight, roomy]))]
     rep0 = _run(tmp_path, payload, _trip(stops, daily_data_gb=1.0))
-    assert rep0.recommended.plans[0].plan.id == "es-tight"     # 4 GB fits 4.39 GB
+    assert rep0.recommended.plans[0].plan.id == "es-tight"      # 4096 MB fits 4096 MB
     rep1 = _run(tmp_path, payload, _trip(stops, daily_data_gb=1.0, transfer_data=0.5))
-    assert rep1.recommended.plans[0].plan.id == "es-roomy"     # 4.5 GB does not
+    assert rep1.recommended.plans[0].plan.id == "es-roomy"      # 4608 MB does not
 
 
 def test_pre_day_needs_the_plan_already_active(tmp_path):

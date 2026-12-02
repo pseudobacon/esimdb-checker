@@ -20,12 +20,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from . import catalog, config, filters, geo
+from . import catalog, config, filters, geo, units
 from . import fx as fx_mod
 from .models import Fx, Leg, Plan, Report, Strategy, StrategyPlan, Trip
 
@@ -253,13 +254,22 @@ class RecommendationEngine:
         return ok
 
     def _data_feasible(self, plan: Plan, legs: list[Leg], daily_target: float) -> bool:
-        """Shared data feasibility: one pool vs the SUM of the legs' needs."""
+        """Shared data feasibility: one pool vs the SUM of the legs' needs.
+
+        Both sides are normalized to provider-convention MB via `units`
+        (1 advertised GB = 1024 MB) and compared with exact Decimal arithmetic.
+        Must stay in lockstep with `filters.meets_data_need_for_days` — they
+        share the same unit policy on purpose. Plans whose unit is unverified
+        are not feasible: the raw value is retained, never guessed.
+        """
         if plan.unlimited:
             return True
         if plan.is_daily_refill():
-            return (plan.daily_cap_gb or 0.0) >= daily_target - 1e-9
-        need = sum(leg.required_gb for leg in legs)
-        return plan.data_gb >= need - 1e-9
+            cap = plan.daily_cap_mb
+            return cap is not None and cap >= units.required_mb(daily_target)
+        need_mb = sum((leg.required_mb for leg in legs), Decimal(0))
+        allowance = plan.allowance_mb
+        return allowance is not None and allowance >= need_mb
 
     def _activation_day(self, legs: list[Leg]) -> int:
         """Travel day a plan gets switched on for this set of legs.
@@ -886,8 +896,26 @@ class RecommendationEngine:
         off_provider = 0
         after_cap_admitted = 0
         after_cap_excluded_strict = 0
+        unverified_unit: list[dict[str, Any]] = []
+        unverified_unit_total = 0
         regional_near: list[dict[str, Any]] = []
         regional_near_total = 0
+
+        # Plans whose data unit could not be resolved from the listing: they are
+        # excluded from data feasibility (never guessed), and surfaced here so the
+        # exclusion is visible instead of silent. Independent of the other gates.
+        for pid, plan in self.plan_by_id.items():
+            if not plan.unverified_unit:
+                continue
+            unverified_unit_total += 1
+            if len(unverified_unit) < _DETAIL_CAP:
+                unverified_unit.append({
+                    "id": pid,
+                    "name": plan.name,
+                    "provider": plan.provider,
+                    "capacity_mb": plan.capacity_mb,
+                    "note": plan.unit_note,
+                })
         for pid, plan in self.plan_by_id.items():
             covered = [lg for i, lg in self.legs
                        if self.leg_by_idx[i].country.slug in self.plan_slugs.get(pid, set())]
@@ -1028,6 +1056,12 @@ class RecommendationEngine:
                     ),
                     "period_days": plan.period_days,
                     "data_gb": None if plan.unlimited else round(plan.data_gb, 2),
+                    "capacity_mb": plan.capacity_mb,
+                    "capacity_unit": plan.capacity_unit,
+                    "unit_basis": plan.unit_basis,
+                    "unit_note": plan.unit_note,
+                    "allowance_mb": None if (plan.unlimited or plan.unverified_unit)
+                    else units.mb_number(plan.allowance_mb),
                 })
 
         # unservable legs: no local pick and not coverable by any feasible multi-leg plan
@@ -1046,6 +1080,8 @@ class RecommendationEngine:
             "after_cap_admitted": after_cap_admitted,
             "after_cap_excluded_strict": after_cap_excluded_strict,
             "data_insufficient_filtered": data_total,
+            "unverified_unit_excluded": unverified_unit,
+            "unverified_unit_excluded_total": unverified_unit_total,
             "unpurchasable_excluded": unpurchasable,
             "provider_filtered_out": off_provider,
             "near_matches": near_matches[:20],

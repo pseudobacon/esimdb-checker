@@ -17,6 +17,7 @@ from __future__ import annotations
 import html
 import re
 
+from . import units
 from .models import Plan
 
 # Strong throttling text patterns (applied to lowercased name + notes).
@@ -152,8 +153,24 @@ def purchasable(plan: Plan) -> tuple[bool, list[str]]:
 
 
 def meets_data_need_for_days(plan: Plan, data_gb: float, days: int) -> bool:
-    need_mb = data_gb * 1000.0
+    """Whether `plan` can deliver at least `data_gb` (GB) over `days`.
+
+    `data_gb` is the *total* requirement in the same GB the user entered. Both
+    the plan's allowance and the requirement are normalized to
+    provider-convention MB via `units` (1 advertised GB = 1024 MB) and compared
+    with exact Decimal arithmetic — this must never drift from the engine's
+    `_data_feasible` gate; both read the same `Plan.allowance_mb` /
+    `Plan.daily_cap_mb` interpretation. Plans whose unit could not be resolved
+    (unverified) fail here rather than being guessed at.
+    """
     if plan.unlimited:
         return True
-    total = plan.effective_total_mb(days)
-    return (total or 0) >= need_mb
+    need_mb = units.required_mb(data_gb)
+    if plan.is_daily_refill():
+        # Per-day cap, rescaled once, over the days the plan is active.
+        per_day = plan.daily_cap_mb
+        if per_day is None:
+            return False
+        return per_day * max(days, 1) >= need_mb
+    allowance = plan.allowance_mb
+    return allowance is not None and allowance >= need_mb

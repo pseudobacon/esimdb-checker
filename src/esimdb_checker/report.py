@@ -371,6 +371,20 @@ def _diagnostics_lines(report: Report) -> list[str]:
     if data_filtered:
         lines.append(f"  filtered before ranking (data below this trip's need): "
                      f"{data_filtered}")
+    unv = d.get("unverified_unit_excluded", [])
+    unv_total = d.get("unverified_unit_excluded_total", len(unv))
+    if unv_total:
+        lines.append(
+            f"  data unit not resolvable from the listing (kept out of data "
+            f"feasibility, shown for reference — NOT recommended): {unv_total}"
+        )
+        for e in unv[:8]:
+            lines.append(
+                f"    ? {e['name']} — {e['provider']} "
+                f"(raw capacity {e['capacity_mb']}): {e['note']}"
+            )
+        if unv_total > len(unv):
+            lines.append(f"    … {unv_total - len(unv)} more ({len(unv)} shown)")
     throttled = d.get("excluded_always_throttled", [])
     # The *_total key is the real count; the detail list is capped and must never be read as one.
     total = d.get("excluded_always_throttled_total", len(throttled))

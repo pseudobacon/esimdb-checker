@@ -2,10 +2,25 @@
 
 A stop is "<destination> <days>" (space-separated, multiword names quoted at the
 shell level). An empty stop "" is a 0-day transfer leg (no destination). Stops are
-ordered; each entered day is one sequential travel-day slot. Transfer/connectivity
-days attached to a leg are NOT charged (no data requirement). Trip totals are
-derived from the legs: total_days = sum(leg.days), required_gb = total_days *
-daily_data_gb.
+ordered; each entered day is one sequential travel-day slot.
+
+A leg is `days` charged days plus `transfer_days` flying days. The flying days are
+slots on the calendar — they sit immediately BEFORE the leg's arrival, so a leg's
+travel-day range (start_day..end_day) spans only the charged days on the ground —
+but they are not free: with `transfer_data` > 0 each one uses that fraction of the
+daily need, charged into the leg it belongs to (a 0-day leg's share goes to the
+next destination leg, or the previous one if it is the trip's tail).
+
+    required_gb(leg) = (days + transfer_days * transfer_data) * daily_data_gb
+    trip.required_gb  = sum over legs          # exact, computed with Decimal
+    trip.total_days   = sum(leg.days)           # charged days only
+    trip.span_days    = last slot = total_days + all transfer days
+
+`daily_data_gb` is in the GB the user enters, and feasibility compares it against
+plan allowances in the provider convention (1 GB = 1024 MB, `units.py`) — a
+1.5 GB/day target is 1536 MB/day, and a plan advertised as 1.5 GB delivers
+1536 MB. A `via` country (a layover) costs no days and no data at all: it only
+gates coverage. See ARCHITECTURE.md §4 for why flying days are charged at all.
 
 Repeated visits to the same country are distinct legs.
 """
