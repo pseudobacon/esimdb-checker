@@ -5,6 +5,316 @@ the current-state snapshot is in [HANDOFF.md](HANDOFF.md).
 
 ---
 
+## 2026-12-02 — Audit: daily-refill feasibility is (and now provably stays) per-day
+
+Question: does the recommendation engine separately verify that a daily-cap plan's refill cap
+satisfies each itinerary day's individual requirement, or only an aggregate
+(`daily_cap_mb × active_days ≥ required_mb`, as `filters.meets_data_need_for_days` computes)?
+
+**Finding: yes, the engine already verifies per day — the aggregate never runs in it.**
+`_data_feasible` (recommend.py) takes the daily-refill branch *before* any total is computed:
+`cap >= units.required_mb(daily_target)`, where `daily_target` is the trip's per-day rate. The
+model's per-day requirement is uniform — every charged day needs exactly `daily_data_gb`,
+transfer days need `transfer_data × daily_data_gb` (less) — so that single comparison is a proof
+the cap meets *each* day, worst day included. Every recommendation path (local pick, whole-trip,
+hybrid, `_servable_scopes`) funnels through `_serves` → `_data_feasible`, and nowhere in the
+engine is `cap × period_days` formed for a refill plan: a refill plan's total is unbounded over
+its validity, the refill rate is the only binding constraint. The aggregate form exists only in
+`filters.meets_data_need_for_days`, which the engine does not call (it is the diagnostics/public
+helper).
+
+**The divergence hole.** The two "must never disagree" gates agree whenever the need accrues
+uniformly across exactly the days given (then `cap × days ≥ need` is algebraically
+`cap ≥ need/days`). They can disagree when a caller passes `days` that exceed the accrual window
+— e.g. the plan's 30-day period against a 5-day concentrated need of 10 GB: a 1 GB/day plan
+passes `meets_data_need_for_days(p, 10.0, 30)` (30720 ≥ 10240) although it cannot deliver 2 GB
+on any day. That is exactly the failure mode the gate exists to prevent, so the hole is closed:
+`meets_data_need_for_days` now takes an optional `daily_data_gb`; for daily-cap plans the
+per-day cap must cover it (aggregate check preserved), and without it the function keeps its
+previous average semantics, so no existing caller changes behavior. The engine's gate and the
+filter's docstrings now state the relationship explicitly (per-day is authoritative; the total
+is equivalent only under uniform accrual).
+
+**Tests (deterministic, offline).** `test_daily_cap_is_gated_per_day_not_in_total` (engine:
+5 days @ 2.0 GB/day; a 1 GB/day plan with 30 GB total is rejected, a 3 GB/day plan accepted,
+and both gates agree); `test_meets_data_need_enforces_the_daily_requirement_when_given`
+(filter: total-sufficient/daily-insufficient plan fails with `daily_data_gb=2.0`, passes with
+`1.0`, pool plans unaffected); `test_concentrated_usage_rejects_total_sufficient_daily_insufficient`
+(full `recommend`: the cheap daily-insufficient plan is filtered and counted, the 3 GB/day plan
+is recommended; with only the insufficient plan, no strategy is claimed). Suite 270 → **273
+passed**, ruff clean. Docs: ARCHITECTURE feasibility rule, HANDOFF invariant 12 extended.
+
+---
+
+## 2026-12-02 — Unit resolution: the magnitude heuristic is unsafe; resolve the unit, not the size
+
+The provider convention from the entry below (1 GB = 1024 MB) is **unchanged and correct for
+feasibility**. What changed is *how the unit is determined*. The previous code had a single
+implicit rule: `capacity_mb >= 1000` → advertised GB (rescale ×1024), else MB. That is unsafe:
+a provider listing that says **"1500 MB"** arrives with `capacity_mb = 1500` and was silently
+rescaled to 1.5 GB (1536 MB), overstating its allowance by 36 MB. Worse, the API's own encoding
+is inconsistent — the folded payload has **no explicit unit field** (the row is
+`[familyIdx, planId, capacityMB, periodDays, prices, null, name, dataCapPer?, notes?]`), and
+`capacityMB` is usually the advertised figure in base-1000 MB ("30 GB" → 30000) but some
+listings store the bare figure ("30 GB" → 30). So the number alone never determined the unit;
+only the listing's text did.
+
+**What the data says.** Across all 29,914 rows of the live folded payload: 87% of finite plans
+state their allowance in the title ("30GB/30Days", "1.5 GB", "500 MB", "1 GB/day"), of which the
+stated value cross-checks against `capacity_mb` in ~99.5% of cases (×1000 encoding, ×1, or the
+rare binary "0.6 GB" → 614). Only ~10 plans in the entire catalog are genuinely ambiguous:
+finite, no title quantity, and neither below 1000 nor a whole multiple of 1000 (e.g. a bare
+`3500`).
+
+**The precedence now implemented in `units.interpret_capacity`** (computed once per plan in
+`Plan.__post_init__`):
+
+1. **Explicit source unit** — a structured unit field, if a future payload exposes one (it
+today does not; the hook is documented).
+2. **Title-derived unit** — parse the plan name for data quantities; speed tokens are rejected
+(`kbps`, `MB/s`, `5G`); per-day figures are detected ("1GB/day", "Daily 500MB") and are not
+confused with pool+period ("30GB/30Days" is not per-day). When the title states a quantity it is
+authoritative for unit *and* advertised value; the raw `capacity_mb` is preserved verbatim and
+cross-checked — a mismatch (e.g. "1.02GB" with raw 1000) is flagged in the note with medium
+confidence, never silently resolved. Daily-refill plans take the per-day figure when the title
+states one, otherwise the unit from the title and the per-day magnitude from the API's encoding.
+3. **Conservative fallback** — only when the title carries no quantity: below 1000 → MB (no
+provider advertises sub-GB in GB); whole multiple of 1000 → GB; anything else → **unverified**:
+the raw value is retained, `allowance_mb` is `None`, both feasibility gates exclude the plan, and
+the report surfaces it (`unverified_unit_excluded` in JSON and a verbose-diagnostics line with the
+raw value and reason) instead of guessing.
+
+**Why threshold-only classification is insufficient.** A threshold encodes a guess about how a
+number was produced, but the same number is produced two different ways ("1500 MB" and "1.5 GB"
+both store 1500; "30 GB" stores 30000 *or* 30). No threshold on the number alone can tell those
+apart; only the listing's own text can. Where the text is silent, the honest answer is "unknown
+unit", not a rescaled guess — and the difference matters directionally: rescaling 1500 to 1536
+makes a plan look 36 MB bigger than it may be, which is exactly the failure mode the data gate
+exists to prevent.
+
+**Changed.** `units.py` rewritten around `CapacityInterpretation` (raw value, unit, unit text,
+value, basis, confidence, normalized MB, note); `provider_allowance_mb` (the magnitude function)
+removed so the unsafe rule cannot be reused. `Plan` gains `capacity_interpretation` /
+`capacity_unit` / `unit_basis` / `unit_confidence` / `unit_note` / `unverified_unit`, and
+`allowance_mb`/`daily_cap_mb` can now be `None` (unverified). Both gates read the same
+interpretation. `StrategyPlan.to_dict` and the regional-alternatives JSON carry the raw value,
+unit, basis, confidence and note; `render_console(verbose)` lists unverified plans. `tests/
+test_data_units.py` rewritten: 19 new/changed tests covering the required cases ("1500 MB" stays
+1500; "1.5 GB" → 1536; "30 GB" → 30720 whether raw is 30 or 30000; ambiguous 1500 not rescaled;
+title beats magnitude; common formats parse; malformed text flagged; both gates agree; reports
+expose the interpretation). Suite: 251 → **270 passed**, ruff clean.
+
+**Live re-verification (cold cache).** `rm -rf .cache && esimdb-checker recommend --itinerary
+asia-2026-remaining.itinerary.json`: recommendation **unchanged** — hybrid, 3 plans, £11.01
+(ESIM.DOG Asia 20 GB + ASIMGO China 1 GB/day + ESIM.DOG Taiwan 3 GB); Simvito 1 GB/day/30d
+whole-trip still £11.83 and interprets as 1024 MB/day (30720 MB over the 30-day trip). All three
+recommended plans now carry `explicit`/`high` unit provenance with the same MB values as before
+(20480 / 1024 / 3072). 33 ambiguous plans across the five destination pages are surfaced in the
+verbose diagnostics and JSON (e.g. "Indonesia" raw 3500, GigSky) — under the old heuristic they
+were silently rescaled 3.5 GB and could have been recommended.
+
+---
+
+## 2026-12-02 — Correction: the base-1000 unit change was wrong
+
+The entry below (same day) concluded that data units should be base-1000 and changed
+`Plan.data_gb`, `Plan.daily_cap_gb` and the feasibility gates to divide by 1000. **That was
+incorrect and is now corrected.** This entry supersedes its unit conclusion; the 28 GB
+arithmetic it documented is still correct.
+
+**Why base-1000 was wrong.** esimdb.com does not sell eSIMs — it is a comparison site that links
+to the providers who do. The providers quote their GB allowances using the provider convention,
+**1 GB = 1024 MB**. The API's `capacity_mb` is simply the *advertised number* encoded in
+base-1000 MB (the site's display unit): a plan advertised as "30 GB" arrives as 30000. Treating
+30000 as a byte count (as the base-1000 change did) understates what the provider actually
+delivers. The correct normalization: a "30 GB" plan is **30720 MB**; a "1.5 GB" plan is **1536
+MB**; a 1.5 GB/day requirement is **1536 MB/day**. (The observation that 84k+ plan names match
+MB/1000 is a fact about the API's *encoding*, not about the providers' selling convention.)
+
+**What changed.**
+
+- New module `src/esimdb_checker/units.py` is the single source of the policy:
+  `PROVIDER_GB_TO_MB = 1024`, `advertised_gb` (the listing's own number),
+  `provider_allowance_mb` (advertised GB × 1024; advertised MB kept as-is), `required_mb`
+  (user need × 1024), all exact `Decimal`. It states that the convention is an assumption about
+  provider-advertised units, not a guarantee of carrier billing or real-world usable data.
+- `Plan.data_gb` / `daily_cap_gb` are now the *advertised* number (display and `price_per_gb`
+  only); new `Plan.allowance_mb` / `daily_cap_mb` carry the normalized provider MB used for
+  feasibility. `Leg.required_mb` / `Trip.required_mb` carry the exact requirement; `Trip.to_dict`
+  and each purchased `StrategyPlan` now publish `capacity_mb` (raw), `advertised_gb` and
+  `allowance_mb` for provenance.
+- Both feasibility gates — the engine's `_data_feasible` and
+  `filters.meets_data_need_for_days` — compare normalized allowance against required MB with exact
+  `Decimal` arithmetic (no float equality, no `1e-9` tolerance, no rounding). The earlier
+  inconsistency (one gate 1024, the other 1000) is eliminated, and the base-1000 follow-up is
+  reverted. The raw `capacity_mb` is never modified; "unlimited" (`capacity_mb == 0`) is never
+  reinterpreted as a finite 0 MB pool.
+- `tests/test_data_units.py` rewritten for the provider convention: 1 GB = 1024 MB, 1.5 GB =
+  1536 MB, 30 GB = 30720 MB, a 1.5 GB/day need = 1536 MB/day, an exactly-fitting plan passes,
+  a plan one MB below the requirement fails (1499 raw MB → 1534.976 MB < 1536), raw values
+  preserved, repeated conversion does not drift, the two gates agree across a spread of
+  capacities/requirements, price-per-GB is consistent, and labels do not misstate the allowance.
+  The one retuned fixture (`test_recommend.py`) now documents that advertised 4 GB = 4096 MB.
+- README and ARCHITECTURE corrected: esimdb.com is stated to be a comparison/linking site whose
+  providers sell the plans; the provider convention (1024) is documented as the feasibility
+  assumption; the "1 GB = 1000 MB" and "slightly conservative" claims are removed; where raw API
+  units are preserved and where normalization occurs is documented.
+
+**Verification.** Full offline suite: **251 passed**, ruff clean. Live cold-cache run of
+`asia-2026-remaining.itinerary.json` (requirement 28.0 GB = 28672 MB): the Simvito 30 GB plan is
+evaluated at 30720 MB, still feasible (headroom 2048 MB), and the recommendation is unchanged;
+the 128 kbps post-allowance throttle warning and the activation/validity assumptions remain
+accurate. See the live check recorded at the end of this entry's session.
+
+---
+
+## 2026-12-02 — Required data explained, and the unit bug it exposed
+
+Started as "why does the report say 28 GB for a 26-day trip at 1.5 GB/day?" The arithmetic was
+fine. Following the number to its source found a real defect in a different place.
+
+**The 28 GB was right; the premise was not.** The requirement is per leg, exact, `Decimal`:
+`(days + transfer_days × transfer_data) × daily_data_gb`. That itinerary's saved file sets
+`daily_data_gb: 1.0` and `transfer_data: 0.5`, so 26 charged days + four flying days at a half
+each = 28.0 GB, and every leg's figure matches the formula. Two things were wrong in the question:
+the trip's daily target is 1.0, not the 1.5 CLI default — `--daily-data`/`--transfer-data` default
+to *unset* so a saved file cannot be silently re-priced by an unquoted default — and even at 1.5
+the answer is **42 GB** (26×1.5 + 4×0.75), not 39, because flying days carry data. `via` contributes
+nothing on either axis; it is a coverage gate. Verified by re-running the same file with
+`--daily-data 1.5` and reading 42.0 back out. Documented in README ("How the required data is
+calculated", with the table-column meanings: a leg's flying day sits *before* its displayed travel-
+day span) and in ARCHITECTURE §4 (new "Required data" subsection, plus the file-wins precedence).
+
+**The defect: the engine gated capacity in binary GB while everything else used the site's.**
+`models._gb_label` prints base-1000 (justified in-code: 84k+ plan names match MB/1000, zero match
+MB/1024) and `filters.meets_data_need_for_days` converts with `need_mb = data_gb * 1000` — but
+`Plan.data_gb` and `Plan.daily_cap_gb` returned `capacity_mb / 1024.0`, and
+`RecommendationEngine._data_feasible` compares that against a need written in the site's GB. So
+for one 10,000 MB plan and one 10.0 GB need, filters answered *feasible* and the engine answered
+*infeasible* — the same question, two units, in the same report. Every pool allowance was
+understated by 7.4%: a plan sold as "30 GB" was gated as 29.30 GB, and a plan sold as **"1.5 GB/day"
+felt a 1.5 GB/day need by 2.5% and was refused.** Both the code comment and ARCHITECTURE §1 asserted
+this was deliberate and "slightly conservative"; it was neither — the comment claimed feasibility
+used "the raw MB", which is not what the code did.
+
+Fixed to base-1000 across the properties, so label, engine gate and diagnostics gate agree. Scope
+of the change is bounded and worth stating: `unit_rate` is `price / data_gb`, a uniform 1.074×
+factor on every plan, so **unit-rate ranking is untouched** — only threshold comparisons move, and
+they move toward the truth, i.e. plans previously rejected for a phantom shortfall become eligible
+again. This trip's answer did not move (28.0 needed clears both 29.30 and 30.0).
+
+**Tests.** `tests/test_data_units.py` — 9 tests: the divisor itself, unlimited, the two-gates-agree
+invariant, an exactly-fits pool plan recommended end-to-end, a "1.5 GB/day" refill plan answering a
+1.5 GB/day need, and a label/gate drift guard that walks the capacities a report can print and
+asserts the engine accepts exactly what the label claims. Six of the nine fail on the old code
+(verified by restoring the 1024 divisor) and all nine pass after the fix. Two guards pass either way
+on purpose: 9,999 MB is still refused for 10 GB, and 29,999 MB still ends with no recommendation —
+fixing a too-strict gate must not make it a rubber stamp. One existing fixture had encoded the bug
+as a premise (`capacity_mb=4500` commented "4.39 GB: short by a hair") and was retuned to 4,000 MB
+with a comment saying why; the test's actual point — the flying day comes out of the serving plan's
+allowance — is unchanged. Suite **233 → 242 passed**, ruff clean.
+
+**A stale `.pyc` produced fake failures here, twice.** An edit that preserves byte size
+(`/1024.0` → `/1000.0`) plus second-granularity mtimes let CPython accept the cached bytecode, so
+the suite failed against source that was already correct, with a *different* failing subset each
+run — indistinguishable from cross-test flakiness. `inspect.getsource` said `/1000.0` while the
+function returned `/1024` values, which is the tell. Cleared `__pycache__`; recorded in HANDOFF as
+the first thing to try before believing a failure, and the likely (unproven) cause of the two
+failures earlier on 2026-12-02.
+
+**The rest of the verification, on live data.** The Simvito 30 GB/30d plan holds 30,000 MB against
+28.0 GB needed — 2,000 MB spare, ~7%. The post-allowance throttle is surfaced correctly:
+`speed_limit=None`, `reduced_speed=128`, so it is classified as after-allowance (not excluded by
+default) and printed inline on the buy line as `⚠ then 128 kbps after the allowance`, with the
+JSON assumption stating why it is acceptable. Validity is the sharp edge: activation day 1 (first
+arrival day 2, lead 1), 30-day window = days 1–30, trip ends day 30 — **zero days of slack**, and
+`activationType` is absent upstream ("activation terms: unspecified"), so a clock that starts at
+download rather than installation strands the last day. The plan is listed on 5 country pages — all
+four legs *and* Vietnam, so the layover gate is satisfied by the plan actually recommended.
+Savings arithmetic checks out: £13.85 − £12.56 = £1.29, £12.72 − £12.56 = £0.16, and the ladder's
++9.0%/+1.3%/+10.2% against the £12.56 floor.
+
+What moved was the market: within ten minutes the same file went from "hybrid 3 plans, £12.36
+cheapest" to "Simvito 30 GB/30d, £12.56 cheapest" as the local plans re-priced on a cache re-fetch.
+That is the honest behaviour of a tool reading live prices, and HANDOFF now says so plainly instead
+of implying recommendations are stable.
+
+## 2026-12-02 — Verification of the performance pass; docs consolidated
+
+No engine changes. This entry records what a real trip was used to check, the test status, and a
+doc tidy-up.
+
+**The 2026-11-30 refactor does not move the answer.** Re-running a live saved itinerary (four legs,
+Vietnam as a `via` gate) after the refactor returns the same strategies, the same three purchases,
+and the same recommendation ordering as before it: cheapest a 3-plan hybrid, `fewest_that_works` a
+single 30 GB/30-day regional. Runtime on a warm cache is **~1.5 s**, consistent with the 2.2 s →
+1.2 s claimed in that entry.
+
+**Live FX is the only thing that moved.** Prices are converted through a live ECB rate, so the same
+trip repriced itself between the two runs a few days apart: whole-trip **£12.52 → £12.56**,
+cheapest hybrid **£12.34 → £12.36**, the two ESIM.DOG locals £2.09 → £2.10 and £3.26 → £3.27, the
+2- and 4-eSIM rungs £13.64 → £13.68 and £13.46 → £13.48. The Tripuck regional was unchanged at
+£6.99. Every ranking, every `vs cheapest` ordering and both savings claims survived; the hybrid's
+edge over the whole-trip option widened £0.18 → £0.20. A pence-level FX drift that reorders nothing
+is the expected behaviour, and it is why the report publishes the rate and its timestamp rather than
+a bare total.
+
+**Tests: 233 passed, `ruff check .` clean, on five consecutive runs.** The first run of the session
+was misleading twice over and is worth recording so nobody re-litigates it: it reported two failures
+(`test_activate_lead_days_reaches_the_engine`, `test_wizard_output_path_failure_is_a_clean_error`)
+that passed individually and then never reappeared, and a targeted re-run exceeded a 120 s timeout.
+That run was **slow, not hung** — the full suite is ~95 s wall-clock on ~7 s of CPU under load
+because the Textual pilot in `tests/test_wizard_tui.py` waits in real time on `pilot.pause()`. No
+mechanism for the two failures was found and none is claimed; they are unproven. The engine's new
+per-plan memoization is the obvious first suspect if they ever return deterministically.
+
+**Docs**: `docs/HANDOFF.md` rewritten as a current-state snapshot only (it had accumulated session
+history, and its completed-work sections duplicated the log). It now states plainly that there is no
+`PROGRESS.md` in this repository — there never was — and that dated entries belong here. Outstanding
+manual checks and the open decisions (licence, `live` marker, CI, duplicate-SKU semantics) are
+carried in the handoff, not here.
+
+*Erratum, later the same day.* The "same three purchases" and "live FX is the only thing that
+moved" observations above are point-in-time and now superseded: the recommendation for that
+itinerary flipped to a single 30 GB plan within ten minutes, and the cause was the local plans
+re-pricing on a cache re-fetch, not FX alone. See the entry above — and note that the claim
+"recommendations are unchanged" is only ever true of a refactor diffed against a snapshot, never of
+the tool's output across days.
+
+---
+
+## 2026-11-30 — Performance and robustness pass
+
+A profile of the six-leg Asia itinerary showed most of the time going to work repeated per
+plan: the speed-cap regexes ran ~1.1M times and the subset-feasibility search made ~254k
+`_serves` calls. Recommendations are unchanged on the saved itineraries (JSON identical apart
+from timestamps); end-to-end time dropped from ~2.2s to ~1.2s.
+
+- **Per-plan memoization** in the engine: speed-cap signals and purchasability are computed
+  once per plan id (`_signals`, `_purchasable`).
+- **`_servable_scopes` is cached by plan shape** (covered legs, capacity, refill, period),
+  the only plan fields `_serves` reads, so identical bundles from different providers share
+  one answer. The "windowed plans" disclosure count is still per plan.
+- **`parse_folded`** parses each family/provider once instead of once per row.
+- **Contiguous-window frontier** (>10 legs) is now an O(n³) prefix DP, replacing the O(n⁵)
+  interval DP. Costs per purchase count matched the old version on 300 random trips, but
+  when two splits cost the same it may pick a different one. The exact partition DP walks
+  masks in numeric order (no sort) and bounds `k` by the subset size.
+- **Destination catalogs are fetched concurrently** (4 workers). Progress is still reported
+  in itinerary order, naming the destination being waited on.
+- **Bug fixes:** `load()` now clears the previous trip's catalogs, fetch status, manifests and
+  source URLs, so a reused engine cannot report a stale failure. HTTP no longer retries
+  non-retryable 4xx errors or sleeps after the last attempt. A missing `.meta.json` no longer
+  crashes the report (`KeyError: 'url'`), and a corrupt snapshot is refetched. Malformed FX
+  responses or cache files now fall back to "FX unavailable" instead of raising. Cached
+  snapshots are read once, not twice. `resolve_coverage` reuses one compiled resolver per `Geo`.
+- **Tests:** `tests/test_robustness.py` (14 tests). Each bug fix has a test that fails on
+  the pre-change code (verified by running it against the old `src/`). The speed-filter
+  cache is checked against the uncached rule, and the window frontier against a
+  brute-force enumeration of contiguous splits.
+
+---
+
 ## 2026-11-22 — The report had grown an audit trail; the answer went under it
 
 The default console output carried everything: diagnostics, the speed-cap status block,

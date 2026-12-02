@@ -6,9 +6,13 @@ report is made reproducible from cached snapshots.
 
 ## 1. Data source
 
-esimdb.com is a Nuxt application. Its page DOM is virtualized (only a few hundred plan
-rows render, in a non-exhaustive order), so DOM scraping would miss most of the catalog.
-Instead this tool calls the **structured JSON endpoints the site itself fetches**:
+esimdb.com is a **comparison site**: it lists data plans and links to the providers who
+actually sell them. This tool reads those listings (read-only GETs); it never transacts
+with esimdb.com or any provider, and the *provider's* checkout terms are what govern a
+purchase — not the listing. The site is a Nuxt application. Its page DOM is virtualized
+(only a few hundred plan rows render, in a non-exhaustive order), so DOM scraping would
+miss most of the catalog. Instead this tool calls the **structured JSON endpoints the
+site itself fetches**:
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -38,10 +42,47 @@ The folded plan payload is compact and **positional**:
 
 Notes:
 - `capacityMB == 0` means **unlimited** data.
-- Labels show capacity in the site's own unit — **1 GB = 1000 MB** (84k+ plan names match
-  MB/1000, none match MB/1024), so a 3000 MB plan prints "3 GB" and the 500 MB packages
-  stay "500 MB". Feasibility maths still uses the raw megabytes, which keeps the checks
-  slightly conservative relative to the label.
+- **Data units — unit resolution precedence, then the provider convention (1 GB = 1024 MB).**
+  The providers sell the plans and quote their GB allowances using the provider
+  convention, 1 GB = 1024 MB. The API gives each plan a raw number (`capacityMB`) and
+  **no explicit unit flag**; its encoding is not guaranteed (a "30 GB" plan usually
+  arrives as 30000, i.e. the advertised figure in base-1000 MB, but some listings store
+  the bare figure, 30). A magnitude-only rule is therefore unsafe: ">= 1000 therefore
+  GB" would read a "1500 MB" package as 1.5 GB (1536 MB), overstating it. The tool
+  resolves the unit by precedence instead (see `src/esimdb_checker/units.py`, the single
+  source of truth):
+  1. **Explicit source unit** — a structured unit field, if a future payload exposes
+     one (the current folded API does not); wired in ahead of everything else.
+  2. **Title-derived unit** — the plan name is the listing's display string ("30 GB",
+     "1.5GB", "500 MB", "1 GB/day"); when it states a data quantity it is
+     authoritative for both unit and advertised value. The raw `capacity_mb` is
+     preserved and cross-checked (`units.interpret_capacity`); a mismatch is flagged in
+     the plan's `unit_note`, never resolved silently.
+  3. **Conservative fallback** — only when the title carries no quantity: below 1000 is
+     read as MB, a whole multiple of 1000 as GB, and anything else (a bare `1500`) is
+     genuinely ambiguous — retained raw, marked `unverified`, and excluded from data
+     feasibility rather than guessed.
+  On top of the resolved unit, four quantities stay distinct:
+  - **source advertised allowance** — `Plan.capacity_mb`, the raw API value, preserved
+    verbatim for provenance and display, never modified;
+  - **normalized allowance (MB)** — `Plan.allowance_mb` / `units.interpret_capacity`:
+    advertised GB rescaled at 1024 ("30 GB" → 30720 MB, "1.5 GB" → 1536 MB), advertised
+    MB kept as-is ("1500 MB" → 1500, never 1536); `None` when the unit is unverified;
+    this is what feasibility is judged on;
+  - **required allowance (MB)** — `Leg.required_mb` / `units.required_mb`: the user's
+    need in the same convention (a 1.5 GB/day target is 1536 MB/day);
+  - **displayed allowance** — `Plan.capacity_label`, the advertised number as listed
+    ("30 GB", "1500 MB", or "N (unit unverified)").
+  Provenance is carried on `Plan` (`capacity_unit`, `unit_basis`, `unit_confidence`,
+  `unit_note`) and in the JSON per plan, so every recommendation states how its unit was
+  resolved. Both feasibility gates — the engine's `_data_feasible` and
+  `filters.meets_data_need_for_days` — read the same `Plan.allowance_mb` /
+  `Plan.daily_cap_mb` and compare against required MB with exact `Decimal` arithmetic
+  and no floating-point equality; an unverified unit fails both. `tests/test_data_units.py`
+  pins the precedence, the convention, and the agreement between the two gates so the
+  historical inconsistency (one gate base-1000, the other 1024) and the unsafe
+  rescale cannot return. This is an assumption about the units providers advertise,
+  not a guarantee of carrier billing or real-world usable data.
 - `dataCapPer` (row index 7, when present and `day`/`month`/`week`) means the capacity is a
   **per-day** (or per-month/week) allowance, not a one-time allotment.
 - `speedLimit` / `reducedSpeed` are in **kbps** (e.g. `5000` = 5 Mbps, matching the plan
@@ -195,11 +236,17 @@ trip was 12,562, and `totals.speed_cap_excluded` repeated the same truncated num
   was listed on).
   Derived: `usd_price`, `price_in(currency, fx)` (convert to a currency via FX),
   `price_and_currency()`, `unlimited`, `capacity_label()`, `period_label()`,
-  `data_cap_label()`, `price_per_gb_usd()`, `effective_total_mb(days)`.
+  `data_cap_label()`, `price_per_gb(currency, fx)`, and the data-unit set from
+  `units.py` — `data_gb`/`daily_cap_gb` (the advertised number, for display and
+  price-per-GB) and `allowance_mb`/`daily_cap_mb` (the normalized provider-convention MB
+  used for feasibility, `None` when the unit is unverified). The unit resolution is
+  computed once in `Plan.__post_init__` and exposed as `capacity_interpretation` /
+  `capacity_unit` / `unit_basis` / `unit_confidence` / `unit_note` / `unverified_unit`.
 - **Leg** — one itinerary segment: `country` (None for a transfer leg), `days` (0 for a
   transfer leg), `transfer_days` (days before this leg; uncharged unless `Trip.transfer_data`
   > 0), `start_day`, `end_day`, `required_gb` (`days × daily_data_gb`, plus charged flying
-  days), `country_name`, `is_transfer`.
+  days; the display number) and `required_mb` (the exact provider-convention MB the
+  feasibility gate compares against), `country_name`, `is_transfer`.
 - **Trip** — the per-destination itinerary: `legs` (ordered), `total_days` (charged days),
   `required_gb`, `daily_data_gb`, `transfer_data` (fraction 0..1 of the daily need a
   transfer/flying day uses; 0 = no data on transfer days), `currency`, `budget`
@@ -282,7 +329,57 @@ map directly so no 2^n table is built, and says so (`totals.partition_search`). 
 the same SKU twice is allowed — two copies of a plan are two legal purchases — and says so both in
 the strategy's assumptions and on its frontier row (`buys_same_plan_twice`).
 
-Feasibility rules:
+### Required data (`required_gb`)
+
+The trip's data requirement is computed per leg, exactly, with `Decimal` — never by
+multiplying the trip's day count by the daily rate:
+
+```
+required_gb(leg) = (leg.days + leg.transfer_days * transfer_data) * daily_data_gb
+trip.required_gb = Σ required_gb(leg)          # 0 for a 0-day transfer leg
+trip.total_days  = Σ leg.days                  # charged days only
+trip.span_days   = last travel-day slot        # charged days + every flying day
+```
+
+So a flying day is a **whole calendar day that uses less data**, and its data has an
+owner: a leg's own `transfer_days` are charged into that leg, and a 0-day transfer leg's
+share is charged to the *next* destination leg (or the previous one, if it is the trip's
+tail) because that is the eSIM which has to be active on the ground. Charging is what
+makes the coverage and validity gates bite on flying days — see the activation and
+validity rules below.
+
+`--itinerary` files carry their own `daily_data_gb` and `transfer_data`, and **the file
+wins** over the CLI defaults (`--daily-data`/`--transfer-data` default to *unset*, not to
+1.5/0, precisely so an unquoted default cannot silently rewrite a saved trip). Passing
+the flag explicitly overrides the file, which is the documented way to re-price a saved
+trip at a different appetite. Every number the report prints is derived from the values
+in the itinerary object it also prints, so a surprising total is always checkable
+against the formula above.
+
+Worked example — the four-leg Asia trip (Indonesia 14 + 1 flying day, Thailand 5 + 1,
+China 6 + 1, Taiwan 1 + 1, at `daily_data_gb 1.0`, `transfer_data 0.5`):
+
+```
+Indonesia   (14 + 1×0.5) × 1.0 = 14.5        Thailand   (5 + 1×0.5) × 1.0 = 5.5
+China       ( 6 + 1×0.5) × 1.0 =  6.5        Taiwan     ( 1 + 1×0.5) × 1.0 =  1.5
+                                            TOTAL 26 charged + 4×0.5 = 28.0 GB
+```
+
+28 GB, not 26: the four flying days are real calendar days carrying half a day's data
+each. And not 39 either — 39 is `26 × 1.5`, which is wrong twice over: that trip's file
+asks for 1.0 GB/day, not the 1.5 GB/day CLI default, and at 1.5 the flying days would
+cost 0.75 GB each, making it 42 GB. `daily_data_gb` is in the GB the user enters; the
+requirement is converted to provider-convention MB once, in `units.py` (§1), for the
+feasibility comparison: 28.0 GB is **28672 MB**, and a 30 GB plan answers it with its
+**30720 MB** normalized allowance.
+
+A `via` country (a layover) contributes **no days and no data at all** — it only gates
+which plans may serve the leg it is attached to. If a layover seems to have changed a
+data total, that is a bug.
+
+### Gates and feasibility
+
+The rules a plan must clear for the legs it serves:
 - **Activation window:** a plan is installed once, `activate_lead_days` before the earliest of
   the legs it serves (**default 1** — installing needs internet, which arrival does not promise;
   0 means install on arrival), and must still be valid when the last of those legs ends:
@@ -309,9 +406,27 @@ Feasibility rules:
 - **Purchasable:** at least one positive price in any currency.
 - **Provider filter:** `--provider` restricts candidates to that provider (by name).
 - **Data feasibility:** a plan serving a set of legs must cover their total data need
-  (`Σ legs.required_gb`, which includes charged flying days when `transfer_data > 0`).
-  A finite plan must have `effective_total_mb ≥ need`; a daily-cap plan's usable total is
-  `capacity_mb × period_days`; unlimited always passes.
+  (`Σ legs.required_mb`, which includes charged flying days when `transfer_data > 0`).
+  Both sides are normalized to provider-convention MB in `units.py` (1 advertised GB =
+  1024 MB) and compared with exact `Decimal` arithmetic — no float equality, no
+  tolerance, no rounding. The plan's allowance is its *resolved* interpretation (title
+  unit first, documented fallback otherwise; §1): a finite pool plan passes when its
+  normalized allowance (`Plan.allowance_mb`: advertised GB × 1024, advertised MB kept
+  as-is) is ≥ the required MB; a "30 GB" plan (raw 30000) therefore offers 30720 MB, and
+  a "1500 MB" package offers 1500, never 1536. A daily-cap plan is gated **per day,
+  never in total**: its per-day normalized cap (`Plan.daily_cap_mb`) must cover the trip's
+  daily target — the worst day's requirement (charged days need exactly the daily rate,
+  transfer days less) — so the plan's usable total (`capacity_mb × period_days`) is
+  never a substitute. `filters.meets_data_need_for_days` enforces the same rule when given
+  `daily_data_gb`; without it, its total form `cap × days ≥ need` is equivalent to the
+  per-day check only when the need accrues uniformly across exactly those days. Unlimited always passes — `capacity_mb == 0` is never
+  reinterpreted as a finite 0 MB pool. A plan whose unit is **unverified** (no title
+  quantity and a non-round magnitude) fails both gates and is surfaced in the report's
+  diagnostics (`unverified_unit_excluded`) rather than guessed. `filters.meets_data_need_for_days`
+  answers the same
+  question for the diagnostics path and must never disagree with the engine on the same
+  input — a disagreement is a unit bug, and `tests/test_data_units.py` asserts the
+  agreement over a spread of capacities and requirements.
 - **Validity:** a plan serving a set of legs, activated at the earliest leg's start, must
   not expire before the last of those legs ends — and, with charged flying days, must be
   active from the first charged pre-day and valid through the last charged tail day (a plan
@@ -376,4 +491,15 @@ hours. The SHA-256 in a report lets you verify the cached bytes match what was u
 - **Currency display.** The requested currency is shown when present, else USD, else the
   plan's first currency; a small FX fallback is used only for *ranking* non-USD-priced
   plans.
+- **The GB convention is an assumption.** Providers quote GB allowances with 1 GB = 1024 MB
+  and the tool normalizes every advertised amount on that basis (§1). That is an assumption
+  about provider-advertised units, not a guarantee of what a carrier bills or what a device
+  can use in practice.
+- **Unit resolution is not certain.** The API gives a raw number with no explicit unit flag
+  and an inconsistent encoding (base-1000 MB, or the bare figure), so the tool resolves the
+  unit from the listing title first and only falls back to magnitude where the title is
+  silent. A value that is neither below 1000 (MB) nor a whole multiple of 1000 (GB) and has
+  no title quantity — e.g. a bare `1500` — is genuinely ambiguous: it is kept raw, marked
+  `unverified`, and excluded from data feasibility rather than guessed as 1.5 GB. Such plans
+  are surfaced in the report, not silently dropped.
 - **No purchase/activation.** Read-only by design.
