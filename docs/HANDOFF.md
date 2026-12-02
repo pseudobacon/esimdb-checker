@@ -1,311 +1,188 @@
 # HANDOFF — current state
 
-Compact snapshot. Design detail lives in [ARCHITECTURE.md](ARCHITECTURE.md); the dated
-history lives in [DEVELOPMENT-LOG.md](DEVELOPMENT-LOG.md).
+A snapshot of **where the code stands and what is unresolved**. Design rationale lives in
+[ARCHITECTURE.md](ARCHITECTURE.md); dated history lives in [DEVELOPMENT-LOG.md](DEVELOPMENT-LOG.md).
 
-Snapshot date: **2026-11-30**.
+**There is no `PROGRESS.md`** — this repository has never had one. Dated development entries go in
+`docs/DEVELOPMENT-LOG.md` (newest first). This file is replaced in place as state changes; it is not
+a log, and session history does not belong here.
+
+Snapshot date: **2026-12-02**. Pushed HEAD `712b96d`; the working tree carries two rounds of
+uncommitted data-unit work, both described in `docs/DEVELOPMENT-LOG.md`: the provider-convention
+correction (1 GB = 1024 MB, exact `Decimal`) and the unit-resolution precedence (title-derived
+unit first, conservative fallback, ambiguous values marked unverified and excluded).
+
+## Status
+
+- `uv run pytest -p no:cacheprovider` → **270 passed**. `uv run ruff check .` → **clean**. Warm-cache
+  `recommend` on a real four-leg itinerary is **~1.5 s**; a cold-cache run was re-verified today
+  (recommendation unchanged: hybrid, 3 plans, £11.01; Simvito 1 GB/day/30d whole-trip £11.83).
+- The suite takes **~95 s wall-clock while using ~5–7 s of CPU** under load. That is slow, **not
+  hung**: the time belongs to `tests/test_wizard_tui.py`, whose Textual pilot waits in real time on
+  `pilot.pause()` — ~3–4 s per test, ~90 s of the total. Allow 2–3 minutes before concluding a run
+  has deadlocked.
+- **Before believing a failure, clear `__pycache__`.** Editing a file so that its byte size is
+  unchanged (e.g. `/1024.0` → `/1000.0`) can leave a stale `.pyc` that CPython accepts as fresh,
+  because invalidation is `(mtime, size)` and second-granularity mtimes collide. The symptom is a
+  test that fails while the source you are reading is correct — and it produces *different*
+  failing subsets between runs, which reads exactly like cross-test flakiness. It has bitten this
+  project twice in one session; the two failures reported at the start of 2026-12-02 (`test_cli.py`
+  lead-days, `test_cli_wizard.py` output-path) were never reproduced and are the leading suspects,
+  though that is not proven.
+- **Recommendations move with live prices.** Not a refactor artefact: the same saved itinerary went
+  from "hybrid, 3 plans, £12.36 cheapest" to "one Simvito 30 GB/30d, £12.56 cheapest" inside ten
+  minutes, because the local plans re-priced on a cache re-fetch (hybrid £12.36 → £12.72). Report
+  totals are point-in-time; the JSON publishes the snapshots, their SHA-256, fetch times and the FX
+  rate, so re-derive with `--refresh` before acting on a number.
 
 ## What this is
 
 A local, keyboard-driven CLI that reads esimdb.com's own JSON endpoints and recommends a
-whole-itinerary eSIM purchase strategy (local / whole-trip / hybrid) against destinations,
-day counts, data need, validity and budget. Research only — it never buys or activates.
+whole-itinerary eSIM purchase strategy (local / whole-trip / hybrid) against destinations, day
+counts, data need, validity and budget. **Research only — it never buys or activates.** The TUI is
+an itinerary interview, not a data-entry grid. No browser and no scraping: one country-page HTML GET
+per destination (which embeds the product JSON) plus `/api/countries/list.json`.
 
-## Current state
-
-| | |
-| --- | --- |
-| Package | `esimdb-checker` 0.1.0, `src/` layout, Python 3.10+, console script `esimdb-checker` |
-| Runtime deps | `httpx`, `textual` — **no browser, no Playwright at runtime** |
-| Tests | **233 passing**, fully offline (respx-mocked API, Textual headless Pilot) |
-| Lint | `ruff check .` **clean, exit 0**. Pre-existing debt (174 findings at the baseline commit) swept in two passes — see DEVELOPMENT-LOG. |
-| Type check | none configured (`mypy` not installed, no config) |
-| CI | none |
-| Publishing | Published at `https://github.com/pseudobacon/esimdb-checker` — **public** (chosen deliberately), default branch `main`, `origin` points there |
-
-## Checks that were actually run (2026-11-30, performance pass)
+## Commands
 
 ```
-uv run pytest -p no:cacheprovider             -> 233 passed in 89.95s
-uv run ruff check .                           -> All checks passed
-esimdb-checker recommend --itinerary asia-2026.itinerary.json --json
-     -> ~1.2 s wall (was ~2.2 s); JSON identical to the pre-change run apart from
-        generated_at and the FX cache note
-tests/test_robustness.py against the pre-change src/ -> 10 of its 14 tests fail (one per
-     fixed bug); the frontier/ordering tests pass on both, as they should
+esimdb-checker recommend            # the recommender
+esimdb-checker recommend-wizard     # TUI interview → itinerary file → recommendation
+esimdb-checker plans|countries|resolve|fetch
 ```
 
-## Checks that were actually run (2026-11-22, re-run after review)
+`recommend` inputs: `--stop 'Country 5'` (repeatable; `+N` transfer days; `via Country` for a
+layover; `''` for an uncharged transfer leg) or `--itinerary PATH`; plus `--days`, `--daily-data`,
+`--transfer-data F`, `--currency`, `--budget` / `--budget-currency`, `--provider`,
+`--include-capped`, `--strict-speed-cap`, `--activate-lead-days N` (default **1**),
+`--max-purchases N`, `--fewer-sims [PCT]` (default 10), `--show-purchases N[,N…]|all`.
+Output: `--json`, `--md`, `--out PATH`, `--verbose`, `--refresh`, `--save-itinerary PATH`,
+`--overwrite`. Global: `--data-dir`.
 
-```
-python -m pytest tests/ -p no:cacheprovider   -> 195 passed in 82.74s
-python -m ruff check .                        -> All checks passed (exit 0)
-esimdb-checker recommend --itinerary asia-2026.itinerary.json    (default install lead = 1 day)
-     -> Cost of convenience: 1 £24.69 / 2 £18.63 / 3 £17.41 / 4 £17.21 / 5 £17.32 / 6 £18.90
-     -> default recommendation: 4 purchases £17.21; header carries
-        "activation: 1 day before the first arrival each plan serves"
-esimdb-checker recommend … --activate-lead-days 0
-     -> 1 £24.69 / 2 £18.63 / 3 £17.19 / 4 £17.21 / 5 £17.12 / 6 £18.70, 5 purchases £17.12
-        (a LONGER install lead buys FEWER eSIMs; see DEVELOPMENT-LOG 2026-11-22)
-esimdb-checker recommend … --fewer-sims        -> 2 eSIMs £18.63 (+8.2%, inside the 10% tolerance)
-esimdb-checker recommend … --max-purchases 2   -> 2 eSIMs £18.63; --max-purchases 1 -> 1 eSIM £24.69
-esimdb-checker recommend … --fewer-sims 3 --max-purchases 4 -> 3 eSIMs £17.41
-esimdb-checker recommend … --fewer-sims 10 --max-purchases 1 -> rule fewest_within_limit,
-     tolerance_met false, header "fewest eSIMs the 1-eSIM limit allows" (no false 10% claim)
-esimdb-checker recommend … --budget 18         -> 4 purchases £17.21, within budget (path used to crash)
-esimdb-checker recommend … --budget 17.5 --max-purchases 2
-     -> "A 3-purchase strategy at £17.41 would fit - a purchase policy is what ruled it out"
-esimdb-checker recommend … --budget 18 --fewer-sims -> 4 purchases: the 2-eSIM split busts £18
-esimdb-checker recommend … --budget 17 --fewer-sims -> 2 eSIMs £18.63; nothing on the ladder fits £17
-esimdb-checker recommend … --show-purchases 3 -> prints the 3-eSIM buy list under the ladder,
-     recommendation unchanged (2 eSIMs £18.63 with --fewer-sims)
-esimdb-checker recommend … --show-purchases all -> one block per ladder row (6 on the sample trip)
-esimdb-checker recommend … --show-purchases 7 -> exit 2: "no feasible option buys [7]; the
-     purchase counts that do exist are [1, 2, 3, 4, 5, 6]"
-esimdb-checker recommend … --show-purchases two -> exit 2: "takes 'all' or purchase counts"
-esimdb-checker recommend … --show-purchases 2,3 --md -> "**What 2 eSIMs would buy**" bullets
-# 34-day scenario with six flying days charged at half (exact, no brackets):
-esimdb-checker recommend --stop 'Taiwan 2 +1' --stop 'Indonesia 14 +1' --stop 'Thailand 5 +1' \
-  --stop 'China 4 +1' --stop 'Taiwan 3 +1' --stop 'China 0 +1' \
-  --daily-data 1 --currency GBP --transfer-data 0.5 --show-purchases all
-     -> 28 charged days over 34 travel days, 31 GB (28 full + six half); ladder
-        1 £24.90 / 2 £13.73 / 3 £12.22 / 4 £11.64 / 5 £10.99 <- recommended
-     -> flying-day assumptions list days 1, 4, 19, 25, 30, 34 per serving plan
-esimdb-checker recommend --itinerary …        -> console, --json, --md, --strict-speed-cap, --include-capped
-pty-driven wizard walkthrough                 -> see README "Verified in a terminal"
-```
+## The output model
 
-## `--show-purchases` — completed 2026-11-22
+The default console/Markdown report **is the answer**: itinerary table, boxed ladder with a
+what-it-buys column and `▸` on the recommended rung, named buy lists, recommendation. Diagnostics,
+speed-cap status, provenance/snapshots and notes come from `--verbose`. `--json` is always complete
+— the typed report carries the full audit trail, `to_text()` never repeats it, and the verification
+assumptions block is no longer printed at all (it lives in JSON). `--show-purchases` expands other
+ladder rows into install lists through the same `_buy_lines()` the recommendation uses: reporting,
+never choosing.
 
-Started and committed 2026-11-22 (`895f6c8`), loose ends closed the same day — this section now
-records the finished state, not open work. It answers a real complaint: the ladder priced six
-ways to buy the trip while only the recommendation said what you would install, so weighing the
-3-eSIM row meant re-running the tool once per row.
+## Invariants worth knowing
 
-What exists: `--show-purchases N[,N…]|all` in `_add_engine_args` (so `recommend` and
-`recommend-wizard` both accept it); `_parse_show_purchases` for syntax; counts resolved against
-`report.purchase_frontier` at the end of `_run_engine` and echoed into
-`report.totals["show_purchases"]` in ladder order; `Report.ladder_strategies` (the live strategy
-per row, deliberately absent from `to_dict()`); `report._expanded_rows()` for console and an
-equivalent block in `render_markdown`; `report._buy_lines()` factored out of the recommendation
-block so both renderers share one implementation; `activation_day` added to each
-`purchase_frontier[].plans` entry in `--json`. Expanded rows print the same
-`verification assumptions:` block as the recommendation (activation timing, validity span, an
-accepted speed cap) in both renderers.
+Each has a longer argument in [ARCHITECTURE.md §4](ARCHITECTURE.md) and dated evidence in
+`DEVELOPMENT-LOG.md`. Breaking one is a regression, not a simplification.
 
-The five loose ends from the first commit, all closed:
+1. **No scraping.** One HTML GET per destination (product JSON is embedded in a Vue variable,
+   not in `<script type=application/json>` tags — those hold only the *page*'s state) plus
+   `/api/countries/list.json`. `meta.description`/`meta.keywords` are a second source of ISO codes.
+2. **Multi-country plans are real candidates**, not curiosities — they were the single largest
+   missed saving on a real trip. The cheapest plan by unit rate is usually a **local** plan.
+   Ranking them needs a two-level key `(unit_rate, price)`; currency and period are normalized.
+3. **Day slots, not dates.** Each leg is `days` charged + `transfer_days` flying; a destination
+   visited twice is two legs. Fractional day counts (`Taiwan 3.7`) were rejected — activation and
+   validity are built on integers.
+4. **Coverage comes from the site**, never invented. The only extra accepted is ISO-3166 naming
+   (Taiwan→TW, Türkiye→TR); nothing that decides whether *China* is inside an "Asia" plan. So the
+   recommendation can be wrong exactly where esimdb.com's own coverage list is wrong.
+5. **A layover is a gate, not a day.** A leg's `via` country costs no days and no data but must
+   appear on any plan serving that leg — including the local-plan shortcut, which must run the same
+   check rather than trusting the leg's own page.
+6. **Money is never mixed.** Prices are converted to the trip currency; the budget converts too
+   (the budget's currency defaults to the trip's, so `--budget 50 --budget-currency USD` means
+   "50 USD"). A ladder row's `vs_cheapest_pct` is null, not 0, when no floor exists.
+7. **Speed caps are a local predicate**, `speed_filter_status.verified` is always `false`, and
+   `mode` is always `local_predicate`. Upstream's toggle is a *client-side* filter (the payload is
+   identical with and without it; the server ignores the parameter). "Capped" means an *unavoidable*
+   throttle on the network — a country mentioning many operators is not capped.
+8. **`--activate-lead-days` defaults to 1** (asserted by a test so it cannot drift; `0` reproduces
+   the pre-2026-11 numbers). It shifts **validity only** — data need is a sum over served legs.
+   The effect is counter-intuitive: a longer lead moves the optimum to *fewer* eSIMs. A negative
+   activation day is valid output.
+9. **A flying day has an owner.** `--transfer-data F` charges each transfer day F× the daily need:
+   a leg's pre-days ride on that leg; a tail 0-day leg rides on the previous leg, which must then
+   stay valid through the layover. F > 0 makes the engine reject plans not active on a charged
+   pre-day or not valid through a charged tail day.
+10. **Precedence is stated.** Cheapest stays the default; `--max-purchases` is a hard limit and
+    `--fewer-sims` a tolerance measured against the *unrestricted* cheapest. A budget outranks
+    convenience; a hard limit outranks a budget. Nothing that fits a limit → recommend nothing
+    loudly, never quietly exceed it. Above 10 legs the contiguous-window fallback says "fewest
+    purchases found" because it does not search every split.
+11. **Every number in a report is reproducible**: snapshots, SHA-256, fetch times and the FX rate
+    are in the JSON. `--refresh` is how you re-derive them; ECB rates are daily reference rates, not
+    a card bill.
+12. **Data units: provider convention (1 GB = 1024 MB), unit resolved by precedence, in exactly
+    one place.** esimdb.com is a comparison site — it links to the providers who sell the plans,
+    and providers quote GB allowances with 1 GB = 1024 MB. The API gives a raw number with **no
+    explicit unit flag** and an inconsistent encoding ("30 GB" usually arrives as
+    `capacity_mb` 30000 — base-1000 MB — but some listings store the bare figure, 30), so a
+    magnitude-only rule ("1500 therefore 1.5 GB") is unsafe: it would misread a "1500 MB" package
+    as 1536 MB. Resolution precedence in `src/esimdb_checker/units.py`
+    (`units.interpret_capacity`): (1) an explicit source unit field if one ever exists; (2) the
+    allowance stated in the plan title ("30 GB", "1.5GB", "500 MB", "1 GB/day"), authoritative for
+    unit and value, with the raw `capacity_mb` preserved and cross-checked — a mismatch is flagged
+    in `unit_note`, not resolved silently; (3) only when the title carries no quantity: below 1000
+    → MB, whole multiple of 1000 → GB, else **unverified** — kept raw, excluded from data
+    feasibility, and surfaced in the report (`unverified_unit_excluded`), never guessed. Both
+    feasibility gates (the engine's `_data_feasible` and `filters.meets_data_need_for_days`) read
+    the same `Plan.allowance_mb`/`Plan.daily_cap_mb` and compare exact `Decimal` MB, so they
+    cannot drift. JSON records per plan: raw value, unit, basis (`explicit`/`inferred`/
+    `unverified`), confidence, note. The history here matters: one gate used 1024 while labels and
+    the other gate used 1000, a follow-up made *everything* 1000, and a later magnitude heuristic
+    silently rescaled ambiguous values of 1000+ into GB — each was wrong in its own way. `tests/
+    test_data_units.py` pins the precedence, the convention, and the two-gate agreement so none of
+    it can return.
 
-1. **Assumptions on expanded rows** — added under the buy list in console and Markdown; a
-   speed-capped alternative is no longer disclosed only via the `⚠` in `_plan_bits`.
-2. **Wizard path tested end-to-end** (`tests/test_cli_wizard.py`) — the flag reaches the report
-   through the interview, and a count no strategy buys exits 2 with no report printed.
-3. **DEVELOPMENT-LOG entry written** (2026-11-22, "The ladder priced six rows but explained one").
-4. **`all` decided uncapped** — an explicit request (unlike the capped diagnostics lists), the
-   compact ladder table above the blocks already shows the rung count, and capping would
-   reintroduce the per-row re-run the flag removes. Recorded in the README next to the flag.
-5. **JSON shape documented** — README "The JSON report": `purchase_frontier` rows,
-   `plans[].activation_day`, `totals.show_purchases`, `purchase_policy`.
+## Outstanding — manual / real-environment checks
 
-Verified: full suite offline — **212 tests, no failures, exit 0** — and `ruff check .` clean
-(run as `python -m pytest tests/ -p no:cacheprovider -q`; `pyproject.toml` also sets
-`addopts = "-q"`, and in a redirected run the "N passed" summary line was absent while every dot
-was printed — check the exit code, not the last line).
+Nothing in the suite covers these; they need a human and the live internet.
 
-## Output pruning, `--verbose`, boxed ladder, TUI results page — completed 2026-11-22
+- **Cold-cache live fetch.** Tests mock HTTP; the 4-worker concurrent fetch (added 2026-11-30) has
+  never run against esimdb.com for real. `rm -rf .cache && esimdb-checker recommend --itinerary …`
+  and check progress still prints in itinerary order, nothing is rate-limited, and the wall time is
+  sane.
+- **The wizard by hand.** The TUI is covered by keyboard-driven tests only — nobody has *used* it.
+  Navigation, edit-with-`e`, back/undo, and saving to a path with and without `--overwrite`.
+- **Purchase-link verification.** Open the URLs a recommendation emits and confirm they are the
+  plans named, at the prices shown, and that the validity terms on the site match what the report
+  assumed. Upstream has no public API contract; this is the only end-to-end truth.
+- **Provider activation semantics.** The API's `activationType` is absent for real plans
+  (`activation_type` is `None`, and the assumptions say "activation terms: unspecified"), so the
+  report can only *assume* the clock starts at installation. Whether a plan starts at purchase,
+  download or first connection is a site/provider question, and it decides whether an exactly-fits
+  validity window actually fits.
 
-The report had grown an audit trail (diagnostics, speed-cap status, provenance/notes,
-snapshots, per-strategy verification assumptions, a family table beside the ladder) that
-buried the answer. The user's rule: the default output is the answer; the audit trail is
-opt-in.
+## Pending decisions (owner, not code)
 
-What changed, all in one commit:
+- **Licence.** The repository is public with no licence, so default copyright applies and no reader
+  has permission to reuse anything. `pyproject.toml` used to claim `MIT` with no LICENSE file; the
+  false claim is gone. Choose a licence and add the field **and** the LICENSE file together — never
+  the field alone.
+- **The `live` extra and `live` pytest marker are aspirational.** `pyproject` declares playwright
+  and registers the marker; **no test carries it and nothing imports playwright**. Either write the
+  live smoke test or delete both.
+- **No CI**, and no packaging/release flow. The suite is only as green as whoever last typed it.
+  A runner would also catch the flakiness question above properly.
+- **Duplicate-SKU purchase semantics.** A split may buy the same multi-country plan once per leg
+  (`local_only` and the frontier's `k = legs` row both do it). Buying two copies is legal, so the
+  search allows it, the assumptions say so, and the ladder row is marked `buys one plan twice`
+  (`buys_same_plan_twice` in JSON). Whether the recommendation should *prefer* one copy — which
+  needs SKU identity inside the partition DP, not just disclosure — is undecided and untested.
 
-- **`--verbose`** (shared output arg, `recommend` + `recommend-wizard`): console and Markdown
-  now skip the itinerary parameter bullets, diagnostics, speed-cap status,
-  provenance/notes/snapshots, and the "Budget: none specified." line by default;
-  `--verbose` restores them. JSON is always complete — it is the machine record, and
-  pruning it would change the schema.
-- **Verification assumptions are no longer printed** in console/Markdown (recommendation
-  block and `--show-purchases` rows alike); they stay in the JSON (`strategies.*.assumptions`,
-  `purchase_frontier` plans) and the speed-cap warning still sits on the plan's detail line
-  via `_plan_bits`.
-- **The family comparison table is gone** — redundant: every ladder rung already says what it
-  buys, and the new table carries a "What it buys" column (`_buys_summary`: single plan →
-  provider + capacity/validity; multi-plan rungs → their shape, `regional + local`,
-  `2 locals + regional` — regional = one plan spanning several legs — not a string of
-  product names; local-only → "locals for all N stays"). The recommended rung is marked `▸`
-  with a legend line.
-- **The ladder is now a boxed table** (`_frontier_table`, hand-rolled box-drawing, fixed
-  column widths) — the same text the TUI shows. The "Fewest that work" line stays above it.
-  Buy-list plans are one dotted line each (serves · price · data · days), and the old long
-  "Itinerary:" summary line is now bullet points under `--verbose` (the legs table stays
-  in the default output).
-- **The TUI no longer exits after the search.** `_search_finished` enters a `results` mode
-  when the report has a ladder: the ladder page (same boxed table, rungs listed as options at
-  the bottom), `1..N` opens a detail page — a rich table per SIM (plan, cost, activation,
-  serves) with the purchase links on their own lines below (intact and copyable, never
-  elided) — `b`/`Esc` back, `q` exits with the completed result (the CLI then prints the
-  report). Error/no-feasible results leave immediately, as before. Ctrl+C on the results
-  pages closes the browser without overwriting the finished result with a cancellation.
+## Other debt
 
-Tests: diagnostic-display assertions moved to `render_console(rep, verbose=True)`; the
-assumptions test was re-pointed at the JSON-side data (`test_expanded_row_assumptions_stay_in_the_data_not_the_output`);
-`tests/test_wizard_tui.py` gained two results-flow tests driving the real app headlessly
-(ladder → detail → back → exit, with a small real `Report` fixture).
-
-## Performance and robustness pass — completed 2026-11-30
-
-Profiled a real run and removed repeated per-plan work. The details and their reasons are in
-DEVELOPMENT-LOG (2026-11-30). What a successor needs to know:
-
-- **Engine memo caches** (`_signals_cache`, `_purchasable_cache` keyed by plan id;
-  `_scope_cache` keyed by covered legs + capacity + refill + period + daily need) assume the
-  engine's flags do not change after construction. `load()` clears per-trip state; keep it
-  that way if you add any. If `_serves` starts reading another plan field, add it to the
-  `_scope_cache` key.
-- **Concurrent fetch** in `load()` (`_FETCH_WORKERS = 4`) shares one `httpx.Client` across
-  threads (safe for sync httpx). Progress and `plans_by_slug` stay in itinerary order.
-- **`_window_frontier`** (>10 legs) is a prefix DP; `test_window_frontier_matches_brute_force`
-  guards it. When two splits cost the same, it may pick a different one than the old
-  interval DP did.
-- `http_get` raises `FetchError` at once on non-retryable 4xx; 429/5xx/transport errors retry.
-
-## Where things live
-
-- `src/esimdb_checker/cli.py` — argparse surface; `recommend`, `recommend-wizard`, `plans`,
-  `countries`, `resolve`, `fetch`. Shared engine flags in `_add_engine_args`.
-- `recommend.py` — acquisition, candidate generation, the purchase-count frontier
-  (`_base_cover_costs` → `_dense_cover` → `_partition_frontier`, or `_window_frontier`
-  above 10 legs), policies (`_choose`), diagnostics, totals.
-- `http.py` / `snapshots.py` / `fx.py` — fetch with retry policy, snapshot cache
-  (`load_cached_json`), FX with cache; all three degrade instead of crashing on damaged input.
-- `filters.py` — `speed_cap_signals` (always-throttled vs after-allowance), `purchasable`,
-  `meets_data_need_for_days`.
-- `wizard.py` — Textual TUI + `--plain` fallback; both build the same `Trip`.
-- `report.py` — console / JSON / Markdown. `render_console`/`render_markdown` take `verbose`
-  (default off: the answer; verbose: the audit trail). `_diagnostics_lines()` is shared by
-  console and Markdown so the two renderers cannot disagree; `_frontier_table()` is the boxed
-  ladder the console and the TUI both show.
-- `itinerary.py`, `models.py` — itinerary model and validation (shared by wizard and CLI).
-  Itinerary files also carry optional `notes` (free-form trip facts that cost no days,
-  e.g. a same-day connection): validated on load, round-tripped through `Trip.notes`,
-  saved by `save_itinerary_file`, kept by the wizard, shown as a `note:` bullet in the
-  `--verbose` report, and in `itinerary.notes` in the JSON.
-  A stop's optional `via` (also a `--stop '… via Country'` marker) names layover countries
-  on that leg's flying day: no days, no data, but they join the coverage gate — the plan
-  serving the leg must be listed on their pages (`_covers_leg` in the engine; the local
-  candidate path checks it too, which is where a via-only local plan used to slip through).
-
-## Decisions worth inheriting
-
-1. **Coverage is a gate, labels are not.** A plan serves a leg only if its id appears on that
-   destination's page. Name/ISO matching only *labels* and warns.
-2. **Data need is a pre-filter, not a diagnostic row.** Plans below the trip's need are counted
-   (`filtered before ranking…`), never enumerated. The enumerated bucket is exactly "met this
-   trip's data need, removed by the cap".
-3. **Speed caps are two-tier by default.** Throttled *from the first byte* (`speedLimit`,
-   `possibleThrottling`) → excluded. Throttled *after the allowance* (`reducedSpeed`) → kept and
-   flagged `⚠ then 128 kbps after the allowance`, because a plan that already covers the need
-   cannot reach that throttle. `--strict-speed-cap` restores the old rule; `--include-capped`
-   admits everything. Unlimited plans have no allowance to exhaust, so a `speedLimit` on one is
-   permanent and stays excluded.
-4. **Every count is a total, never a list length.** Detail rows are capped by `_DETAIL_CAP`;
-   `*_total` keys carry the real figures. Two truncation bugs of this class were found and fixed.
-5. **The wizard is keyboard-only.** No buttons, no mouse capture (verified: no mouse-tracking
-   sequence in the byte stream), so native terminal copy still works.
-6. **A plan's page set is not its servable set.** Multi-leg candidates are generated per
-   leg set the plan would actually be bought for, not per the legs it happens to be listed
-   on: feasibility is re-checked per set, only maximal servable sets are kept as dedupe
-   keys, and >= 2 **legs** (not countries) qualifies — so repeat visits share one plan and a
-   plan too short for the whole trip can still serve a window of it. Rejected multi-leg
-   plans are explained by `regional_near_matches` / `regional_alternatives` rather than
-   vanishing. See DEVELOPMENT-LOG 2026-11-21.
-7. **The families are labels over one search, not three searches.** The engine prices every
-   purchase count (1 eSIM … one per leg) and calls k=1 `whole_trip`, k=legs `local_only`, the
-   rest `hybrid`. They used to be enumerated separately, which meant a 2-eSIM answer was
-   unpriceable and often unfindable — the search bought at most one multi-country plan. Cheapest
-   stays the default recommendation; `--max-purchases` (hard limit) and `--fewer-sims [PCT]`
-   (fewest within a tolerance, default 10%) are opt-in, and a limit nothing fits recommends
-   nothing rather than quietly exceeding it. A split may buy the same SKU twice; that is legal
-   and says so in the assumptions. See DEVELOPMENT-LOG 2026-11-22.
-8. **Provenance is part of the record.** Snapshots, SHA-256, fetch times and the FX rate are in
-   every report's JSON, and `speed_filter_status.mode` always states `local_predicate` vs
-   `verified_site_toggle` honestly. In the human output they are the audit trail: shown with
-   `--verbose`, not in the default answer (see the 2026-11-22 section above).
-9. **The convenience tolerance and the budget have a stated order of precedence.** `--fewer-sims`
-    measures its tolerance against the *unrestricted* cheapest total even when `--max-purchases`
-    binds — if nothing inside the limit is within tolerance, the rule becomes `fewest_within_limit`
-    and the report says so instead of claiming a percentage it missed. A budget outranks
-    convenience (a convenient split that busts it is not bought) but a hard `--max-purchases` does
-    not, so an over-budget recommendation under a limit is allowed and the budget line names the
-    purchase count that *would* have fitted rather than claiming nothing exists. Every row of the
-    ladder is also priced with the same currency clock (`vs_cheapest_pct` is null, not zero, when
-    no floor exists), and the contiguous-window fallback says "fewest purchases found" because
-    above 10 legs it does not search every split. Fixed after review; see DEVELOPMENT-LOG 2026-11-22.
-10. **Installation happens where the internet is known.** `activate_lead_days`
-    (`--activate-lead-days N`, **default 1**, asserted by a test so it cannot drift; 0 reproduces
-    the pre-2026-11 numbers) moves every activation to N days before the earliest leg a
-    plan serves — through one `_activation_day(legs)` helper used by local candidates, multi-leg
-    candidates, strategies, diagnostics and the assumption text, so no site can forget it. It shifts
-    **validity only**: data need is a sum over served legs and the lead-in day is not one of them.
-    The consequence is measured and counter-intuitive — tight short-validity plans are the cheap glue
-    of many-purchase splits, so a longer lead moves the optimum to *fewer* eSIMs (sample trip: 5 → 4
-    → 3 as the lead goes 0 → 1 → 2). A negative activation day is valid output; the human report
-    no longer prints per-plan activation lines (the header states the lead, the JSON and the
-    strategy assumptions carry the exact day).
-
-11. **An alternative must be described in the same detail as the answer.** `--show-purchases`
-    expands "Cost of convenience" rows into install lists using `_buy_lines()`, the same helper the
-    recommendation uses, so the two cannot drift in wording or detail — and the expanded rows now
-    carry the same `verification assumptions:` block (activation timing, validity span, an accepted
-    speed cap), so a capped alternative is not disclosed less honestly than the answer. It is
-    reporting, not choosing: nothing about which strategy is recommended moves. Rows are named by
-    purchase count, validated against the rows that actually exist, and an impossible count exits 2
-    naming the feasible ones rather than printing nothing. `Report.ladder_strategies` carries the
-    live strategies and stays out of `to_dict()` because `purchase_frontier` already publishes that
-    information. `all` is deliberately uncapped (explicit request; the ladder table shows the rung
-    count). See DEVELOPMENT-LOG 2026-11-22 and the "completed" section above.
-12. **A flying day is a whole calendar day with partial use — and its data must have an owner.**
-    `--transfer-data F` charges each transfer day F× the daily need: a leg's pre-days ride on that
-    leg, a tail 0-day leg rides on the previous leg, which must then stay valid through the layover.
-    With F > 0 the engine rejects any plan/leg-set not active on a charged pre-day (exactly what
-    `--activate-lead-days 0` breaks) or not valid through a charged tail day. Fractional day slots
-    (`Taiwan 3.7`) were rejected: they would break the integer day model activation and validity are
-    built on. Default 0 keeps every existing report identical; the fraction is saved in itinerary
-    files and round-trips. See DEVELOPMENT-LOG 2026-11-22 ("Flying days are half-days").
-13. **The default report is the answer, not the audit trail.** Console/Markdown print the
-    itinerary, the boxed ladder (with a what-it-buys column and a `▸` on the recommended rung),
-    the named buy lists, and the recommendation. Diagnostics, speed-cap status, provenance,
-    snapshots, and the no-budget line come back with `--verbose`; the verification assumptions
-    are never printed anymore — they live in the JSON, where a machine can check them. The
-    per-family table was deleted as redundant with the ladder. The TUI shows the same ladder
-    in place after the search, with each rung openable to a per-SIM detail page (cost,
-    activation, purchase link) and back/exit keys.
-
-## Known debt / open items
-
-- Lint debt is swept. Re-run `ruff check .` before adding code; keep future sweeps out of
-  feature diffs.
-- `pyproject` declares a `live` extra (playwright) and a `live` pytest marker; **no live test
-  exists**. Either write it or delete both. The comment now says so.
-- **Licence is unchosen, and the repository is public.** `pyproject.toml` used to claim `MIT`
-  with no LICENSE file anywhere; the claim is now removed (see DEVELOPMENT-LOG, 2026-11-11).
-  With no licence, default copyright applies — anyone reading the public repo has no permission
-  to reuse the code. If that is not intended, choose a licence and add the field *and* a LICENSE
-  file together; do not re-add the field on its own.
-- `itinerary.py` currency list and the wizard's currency list should not be able to drift; they
-  are shared today but only by import.
-- No cross-leg dedupe of identical SKUs: a strategy can buy the *same* multi-country plan
-   once per leg (seen in a synthetic fixture: one plan bought three times; the `local_only`
-   row and the frontier's `k = legs` row both do it). Buying two copies of an SKU is legal,
-   so the search allows it, `_strategy_for_split` states it in the strategy's assumptions, and
-   the ladder row is marked `buys one plan twice` (`buys_same_plan_twice` in `--json`) instead of
-   leaving it silent. Whether the recommendation should *prefer* one copy over two — which needs
-   SKU identity inside the partition DP, not just disclosure — is still open and untested.
-- No CI, no packaging release flow, no screenshots/GIF in the README.
+- `itinerary.py`'s currency list and the wizard's currency list are shared only by import; they
+  should not be able to drift.
+- No screenshots/GIF in the README.
+- Not modelled at all: taxes, device bands, SIM locks, tethering/voice policy, registration.
+  ESIM.DOG charges tax at checkout **only on Apple Pay**, so card purchases are shown at full
+  accuracy; an Apple Pay total will exceed the report.
 
 ## Do not publish (ignored by design)
 
-`itinerary.json` and any real trip file (personal travel plans), `.cache/` (acquired API
-snapshots), `report.md` / `report.json` (generated), `.venv/`, all caches, `.env`, browser
-profiles. Synthetic test payloads live inline in `tests/` and *are* published deliberately.
+`itinerary.json` and any real trip file (`*.itinerary.json`, `itineraries/`, `trips/` — personal
+travel plans), `.cache/` (acquired API snapshots), `report.md` / `report.json` / `*.report.*`
+(generated), `.venv/`, all caches, `.env` (`!.env.example`), `*.pem`, `*.key`, browser profiles,
+`*.log`, `*.out`, `scratch/`, `tmp/`. Synthetic test payloads live inline in `tests/` and *are*
+published deliberately. `*.json` in general is **not** ignored, so fixtures stay trackable.
