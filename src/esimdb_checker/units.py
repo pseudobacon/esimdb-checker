@@ -22,7 +22,16 @@ Unit-resolution precedence (also documented in README and ARCHITECTURE):
    carries a data quantity, it is authoritative: the unit *and* the advertised
    value come from it. The raw `capacity_mb` is preserved for provenance and
    cross-checked; a mismatch is flagged in `note`, never resolved silently.
-3. **Conservative fallback** — only when the title carries no data quantity:
+3. **Documented provider research** — a curated lookup
+   (`PROVIDER_RESEARCH`) keyed by exact (provider, title, raw capacity,
+   period) match, applied when the title carries no data quantity. It holds
+   only plans whose provider's own public listing states the allowance and
+   period for that exact plan; each entry records the source URL, the date
+   checked, and the verbatim listing line so every promotion stays
+   auditable. A raw value that merely looks like a round number is never a
+   reason to add an entry — magnitude alone is never sufficient.
+4. **Conservative fallback** — only when the title carries no data quantity
+   and no research entry matches:
    - a value below 1000 is read as MB (no provider advertises sub-GB
      allowances in GB);
    - a whole multiple of 1000 is read as GB ("30000" -> 30 GB);
@@ -62,6 +71,53 @@ _UNIT_FACTORS: dict[str, Decimal] = {
     "KB": Decimal(1) / Decimal(PROVIDER_GB_TO_MB),
 }
 
+
+@dataclass(frozen=True)
+class ProviderResearch:
+    """Explicit provider-listing evidence for one ambiguous plan.
+
+    Added only when the provider's own public listing states the data amount
+    (and period) for exactly this plan — never on magnitude. `source` is the
+    page checked, `fetched` the date it was checked, `quote` the verbatim
+    listing line.
+    """
+
+    provider_slug: str
+    title: str
+    capacity_mb: int
+    period_days: int
+    unit: str
+    value: Decimal
+    source: str
+    fetched: str
+    quote: str
+
+
+PROVIDER_RESEARCH: tuple[ProviderResearch, ...] = (
+    # GoMoWorld 7-day single-country plans, observed on the 2026-12-02 folded
+    # API: bare destination title, boilerplate activation note, caps
+    # 1200/1700/2500. The provider's destination pages (checked 2026-12-03)
+    # each state the allowance and period verbatim; the API's period (7) and
+    # EUR price (3.99) match the listing in every case.
+    ProviderResearch("gomoworld", "China", 1200, 7, "GB", Decimal("1.2"),
+                     "https://www.gomoworld.com/en/destinations/China",
+                     "2026-12-03", "1.2GB  7-day plan  €3.99"),
+    ProviderResearch("gomoworld", "Indonesia", 1700, 7, "GB", Decimal("1.7"),
+                     "https://www.gomoworld.com/en/destinations/Indonesia",
+                     "2026-12-03", "1.7GB  7-day plan  €3.99"),
+    ProviderResearch("gomoworld", "Taiwan", 1700, 7, "GB", Decimal("1.7"),
+                     "https://www.gomoworld.com/en/destinations/Taiwan",
+                     "2026-12-03", "1.7GB  7-day plan  €3.99"),
+    ProviderResearch("gomoworld", "Thailand", 2500, 7, "GB", Decimal("2.5"),
+                     "https://www.gomoworld.com/en/destinations/Thailand",
+                     "2026-12-03", "2.5GB  7-day plan  €3.99"),
+)
+
+_RESEARCH_LOOKUP: dict[tuple[str, str, int, int], ProviderResearch] = {
+    (r.provider_slug, r.title, r.capacity_mb, r.period_days): r
+    for r in PROVIDER_RESEARCH
+}
+
 # A data quantity in a title: digits (optionally decimal), optional space, unit.
 # The unit must not be immediately extended by another letter, which rejects
 # "kbps"/"mbps"/"gbps" at the regex level; "/s" speeds are rejected below.
@@ -88,7 +144,9 @@ class CapacityInterpretation:
     `value` is the advertised magnitude in `unit` (per-day for daily-refill
     plans). `basis` records which tier of the precedence won:
     "explicit" (title states the allowance), "inferred" (documented
-    magnitude fallback), "unverified" (genuinely ambiguous — retained raw),
+    magnitude fallback), "researched" (the provider's public listing states
+    the allowance for this exact plan; see `PROVIDER_RESEARCH`),
+    "unverified" (genuinely ambiguous — retained raw),
     or "unlimited" (capacity_mb == 0). `normalized_mb` is the
     provider-convention MB a feasibility comparison uses; it is None exactly
     when the unit is unverified (and for unlimited, which callers detect via
@@ -182,13 +240,19 @@ def _choose(candidates: list[tuple[Decimal, str, str, bool]],
 
 
 def interpret_capacity(
-    capacity_mb: int, name: str, data_cap_per: str | None = None
+    capacity_mb: int, name: str, data_cap_per: str | None = None,
+    *, provider_slug: str | None = None, period_days: int | None = None
 ) -> CapacityInterpretation:
     """Interpret a plan's raw capacity into a provider-convention allowance.
 
     See the module docstring for the precedence: explicit source unit, then the
-    title's stated allowance, then a conservative documented fallback that
-    never silently rescales a value that could plausibly be MB.
+    title's stated allowance, then the documented provider-research tier,
+    then a conservative documented fallback that never silently rescales a
+    value that could plausibly be MB. `provider_slug` and `period_days`
+    (optional) enable the research tier: an exact (provider, title, capacity,
+    period) match in `PROVIDER_RESEARCH` resolves the unit from the
+    provider's stated listing. Without them the behaviour is exactly the
+    title + fallback + unverified policy.
     """
     if capacity_mb == 0:
         return CapacityInterpretation(
@@ -243,7 +307,24 @@ def interpret_capacity(
             "- title is authoritative",
         )
 
-    # No data quantity in the title: documented, conservative fallback.
+    # No data quantity in the title (or it was malformed). First the
+    # documented provider-research tier: an exact (provider, title, capacity,
+    # period) match resolves the plan from the provider's own stated listing.
+    if provider_slug is not None and period_days is not None:
+        hit = _RESEARCH_LOOKUP.get((provider_slug, name, capacity_mb, period_days))
+        if hit is not None:
+            normalized = hit.value * _UNIT_FACTORS[hit.unit]
+            daily = data_cap_per == "day"
+            return CapacityInterpretation(
+                capacity_mb, hit.unit, None, hit.value, "researched", "high",
+                normalized,
+                f"no unit in title; provider listing ({hit.source}, fetched "
+                f"{hit.fetched}) states {hit.quote!r} for this exact plan "
+                f"(period {hit.period_days} days); allowance rescaled at 1024"
+                + (" per day (daily-refill plan)" if daily else ""),
+            )
+
+    # Then the documented, conservative magnitude fallback.
     if capacity_mb < API_MB_PER_ADVERTISED_GB:
         return CapacityInterpretation(
             capacity_mb, "MB", None, Decimal(capacity_mb), "inferred", "medium",
