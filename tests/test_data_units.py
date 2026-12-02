@@ -232,6 +232,44 @@ def test_daily_refill_label_and_cap():
 
 
 # --------------------------------------------------------------------------
+# concentrated usage: the daily cap is gated per day, never in total
+# --------------------------------------------------------------------------
+def test_daily_cap_is_gated_per_day_not_in_total(tmp_path):
+    """10 GB over 5 days (2 GB/day). A 1 GB/day refill plan holds 30 GB in total —
+    far more than enough — but cannot deliver 2 GB on any single day: rejected.
+    The engine's check is per day, independent of the total."""
+    trip = build_trip([(ES, 5, 0)], daily_data_gb=2.0, currency="USD")
+    assert trip.required_mb == Decimal(10240)
+    slow = _plan(capacity_mb=1000, name="Spain Daily 1GB", data_cap_per="day")
+    fast = _plan(capacity_mb=3000, name="Spain Daily 3GB", data_cap_per="day")
+    # the slow plan's TOTAL allowance clears the trip's need ...
+    assert slow.daily_cap_mb * slow.period_days >= trip.required_mb
+    # ... yet its daily cap is under the worst day's requirement
+    engine = _engine(tmp_path)
+    assert engine._data_feasible(slow, [trip.legs[0]], 2.0) is False
+    assert engine._data_feasible(fast, [trip.legs[0]], 2.0) is True
+    # and both gates agree on the concentrated need when the daily rate is given
+    assert filters.meets_data_need_for_days(slow, 10.0, 5, daily_data_gb=2.0) is False
+    assert filters.meets_data_need_for_days(fast, 10.0, 5, daily_data_gb=2.0) is True
+
+
+def test_meets_data_need_enforces_the_daily_requirement_when_given():
+    """The filter's aggregate alone (cap x days >= total) is not a substitute for
+    the per-day gate: with the daily rate supplied, a total-sufficient,
+    daily-insufficient refill plan fails even against its full 30-day period."""
+    p = _plan(capacity_mb=1000, name="Spain Daily 1GB", data_cap_per="day")
+    # 10 GB total; 1024 x 30 = 30720 MB clears it ...
+    assert filters.meets_data_need_for_days(p, 10.0, 30) is True
+    # ... but 2 GB/day cannot be delivered from a 1 GB/day cap.
+    assert filters.meets_data_need_for_days(p, 10.0, 30, daily_data_gb=2.0) is False
+    # ... while 1 GB/day is.
+    assert filters.meets_data_need_for_days(p, 10.0, 30, daily_data_gb=1.0) is True
+    # Pool plans are unaffected by the daily parameter.
+    pool = _plan(capacity_mb=30000, name="Spain 30GB/30Days")
+    assert filters.meets_data_need_for_days(pool, 10.0, 5, daily_data_gb=2.0) is True
+
+
+# --------------------------------------------------------------------------
 # the raw source value is preserved; labels never misstate
 # --------------------------------------------------------------------------
 def test_raw_api_mb_values_are_preserved():
@@ -396,6 +434,41 @@ def test_reports_expose_the_unit_interpretation(tmp_path):
     assert d["unit_confidence"] == "high"
     assert "30GB" in d["unit_note"]
     assert d["allowance_mb"] == 30720
+
+
+def test_concentrated_usage_rejects_total_sufficient_daily_insufficient(tmp_path):
+    """End to end: on a concentrated-usage itinerary (2 GB/day), the cheap
+    1 GB/day plan — whose 30-day total far exceeds the 10 GB need — must not be
+    recommended; the 3 GB/day plan is, and the shortfall is counted, not hidden."""
+    trip = build_trip([(ES, 5, 0)], daily_data_gb=2.0, currency="USD")
+    payload = build_plans_payload([
+        _entry("slow", 1000, 30, 5.0, name="Spain Daily 1GB", data_cap_per="day"),
+        _entry("fast", 3000, 30, 9.0, name="Spain Daily 3GB", data_cap_per="day"),
+    ])
+
+    with respx.mock(assert_all_called=False) as router:
+        mock_geo_routes(router)
+        mock_plans_route(router, "spain", payload)
+        engine = _engine(tmp_path)
+        engine.load(trip)
+        report = engine.recommend(trip)
+
+    assert report.recommended is not None
+    assert report.recommended.plans[0].plan.id == "fast"
+    assert report.diagnostics["data_insufficient_filtered"] == 1
+
+    # And when only the daily-insufficient plan exists, no strategy is claimed.
+    payload_slow = build_plans_payload(
+        [_entry("slow", 1000, 30, 5.0, name="Spain Daily 1GB", data_cap_per="day")])
+    with respx.mock(assert_all_called=False) as router:
+        mock_geo_routes(router)
+        mock_plans_route(router, "spain", payload_slow)
+        engine = _engine(tmp_path)
+        engine.load(trip)
+        report = engine.recommend(trip)
+
+    assert report.recommended is None
+    assert report.diagnostics["data_insufficient_filtered"] == 1
 
 
 def test_an_unverified_plan_is_excluded_and_surfaced(tmp_path):

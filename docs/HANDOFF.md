@@ -7,14 +7,18 @@ A snapshot of **where the code stands and what is unresolved**. Design rationale
 `docs/DEVELOPMENT-LOG.md` (newest first). This file is replaced in place as state changes; it is not
 a log, and session history does not belong here.
 
-Snapshot date: **2026-12-02**. Pushed HEAD `712b96d`; the working tree carries two rounds of
-uncommitted data-unit work, both described in `docs/DEVELOPMENT-LOG.md`: the provider-convention
-correction (1 GB = 1024 MB, exact `Decimal`) and the unit-resolution precedence (title-derived
-unit first, conservative fallback, ambiguous values marked unverified and excluded).
+Snapshot date: **2026-12-02**. Branch `perf-robustness-pass` at `066ca6b`, pushed and open as
+[PR #1](https://github.com/pseudobacon/esimdb-checker/pull/1) against `main` (do not merge
+without review). That branch carries the performance/robustness pass (`712b96d`) and the
+data-unit work — the provider-convention correction (1 GB = 1024 MB, exact `Decimal`) and the
+unit-resolution precedence (title-derived unit first, conservative fallback, ambiguous values
+marked unverified and excluded). The working tree additionally carries the daily-refill
+feasibility audit (per-day gate documented and pinned by tests; `meets_data_need_for_days`
+gained a `daily_data_gb` parameter), described in `docs/DEVELOPMENT-LOG.md`.
 
 ## Status
 
-- `uv run pytest -p no:cacheprovider` → **270 passed**. `uv run ruff check .` → **clean**. Warm-cache
+- `uv run pytest -p no:cacheprovider` → **273 passed**. `uv run ruff check .` → **clean**. Warm-cache
   `recommend` on a real four-leg itinerary is **~1.5 s**; a cold-cache run was re-verified today
   (recommendation unchanged: hybrid, 3 plans, £11.01; Simvito 1 GB/day/30d whole-trip £11.83).
 - The suite takes **~95 s wall-clock while using ~5–7 s of CPU** under load. That is slow, **not
@@ -127,7 +131,11 @@ Each has a longer argument in [ARCHITECTURE.md §4](ARCHITECTURE.md) and dated e
     feasibility, and surfaced in the report (`unverified_unit_excluded`), never guessed. Both
     feasibility gates (the engine's `_data_feasible` and `filters.meets_data_need_for_days`) read
     the same `Plan.allowance_mb`/`Plan.daily_cap_mb` and compare exact `Decimal` MB, so they
-    cannot drift. JSON records per plan: raw value, unit, basis (`explicit`/`inferred`/
+    cannot drift. Daily-cap plans are gated **per day, never in total**: the engine compares the
+    refill cap against the trip's daily target (the worst day's requirement — charged days need
+    exactly the daily rate, transfer days less), so `cap × period_days` can never substitute; the
+    filter enforces the same rule via its `daily_data_gb` parameter (its total-only form is
+    equivalent only when the need accrues uniformly across exactly the days given). JSON records per plan: raw value, unit, basis (`explicit`/`inferred`/
     `unverified`), confidence, note. The history here matters: one gate used 1024 while labels and
     the other gate used 1000, a follow-up made *everything* 1000, and a later magnitude heuristic
     silently rescaled ambiguous values of 1000+ into GB — each was wrong in its own way. `tests/

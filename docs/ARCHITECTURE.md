@@ -413,10 +413,13 @@ The rules a plan must clear for the legs it serves:
   unit first, documented fallback otherwise; §1): a finite pool plan passes when its
   normalized allowance (`Plan.allowance_mb`: advertised GB × 1024, advertised MB kept
   as-is) is ≥ the required MB; a "30 GB" plan (raw 30000) therefore offers 30720 MB, and
-  a "1500 MB" package offers 1500, never 1536. A daily-cap plan is gated per day
-  instead: its per-day normalized cap (`Plan.daily_cap_mb`) must cover the daily
-  requirement (its usable total is `capacity_mb × period_days`, but the binding question
-  is the daily refill rate). Unlimited always passes — `capacity_mb == 0` is never
+  a "1500 MB" package offers 1500, never 1536. A daily-cap plan is gated **per day,
+  never in total**: its per-day normalized cap (`Plan.daily_cap_mb`) must cover the trip's
+  daily target — the worst day's requirement (charged days need exactly the daily rate,
+  transfer days less) — so the plan's usable total (`capacity_mb × period_days`) is
+  never a substitute. `filters.meets_data_need_for_days` enforces the same rule when given
+  `daily_data_gb`; without it, its total form `cap × days ≥ need` is equivalent to the
+  per-day check only when the need accrues uniformly across exactly those days. Unlimited always passes — `capacity_mb == 0` is never
   reinterpreted as a finite 0 MB pool. A plan whose unit is **unverified** (no title
   quantity and a non-round magnitude) fails both gates and is surfaced in the report's
   diagnostics (`unverified_unit_excluded`) rather than guessed. `filters.meets_data_need_for_days`
