@@ -22,7 +22,10 @@ once, on purpose.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
+
+from . import units
 
 
 # ---------------------------------------------------------------------------
@@ -47,12 +50,14 @@ class Country:
 # plan
 # ---------------------------------------------------------------------------
 def _gb_label(mb: int) -> str:
-    """Capacity in the site's own unit: 1 GB = 1000 MB.
+    """Render a raw base-1000 MB number the way the site displays it.
 
-    The API stores megabytes and the plans' advertised names match MB/1000
-    (84k+ names agree, zero match MB/1024), so labels use base-1000 to show what
-    the site sells. Sub-GB amounts (the 500 MB packages) stay in MB.
-    Display only: feasibility maths keeps using the raw MB via `data_gb`.
+    "30000" -> "30 GB", "1500" -> "1.5 GB", "500" -> "500 MB". This is a pure
+    rendering of the raw API number for places where no interpretation is
+    available; `Plan.capacity_label` uses the resolved interpretation instead.
+    The label is the provider's advertised allowance, not a byte count — the
+    normalized allowance feasibility is judged on is `Plan.allowance_mb`. See
+    `units.py` for the full policy.
     """
     if mb < 1000:
         return f"{mb} MB"
@@ -69,7 +74,10 @@ class Plan:
     provider: str
     provider_slug: str | None
     prices: dict[str, float]          # currency code -> price (USD always present)
-    capacity_mb: int                   # 0 = unlimited; per-day amount if data_cap_per == "day"
+    capacity_mb: int                   # raw API value, preserved verbatim; 0 = unlimited;
+                                       # per-day amount if data_cap_per == "day". The unit is
+                                       # resolved in __post_init__ (units.py); see
+                                       # capacity_interpretation for provenance.
     period_days: int                   # 0 = unknown validity
     data_cap_per: str | None = None # "day" (daily-refill) | None
     speed_limit: float | None = None   # kbps (None = not speed-capped)
@@ -90,10 +98,49 @@ class Plan:
     new_user_only: bool = False
     notes: str | None = None
 
+    def __post_init__(self) -> None:
+        # Interpret the raw capacity exactly once, here: every consumer (labels,
+        # both feasibility gates, JSON provenance) then reads the same result.
+        self._capacity = units.interpret_capacity(
+            self.capacity_mb, self.name, self.data_cap_per
+        )
+
     # ---- derived values ---------------------------------------------------
     @property
     def unlimited(self) -> bool:
         return self.capacity_mb == 0
+
+    @property
+    def capacity_interpretation(self) -> units.CapacityInterpretation:
+        """The full interpretation of `capacity_mb` (provenance + confidence)."""
+        return self._capacity
+
+    @property
+    def capacity_unit(self) -> str | None:
+        """Resolved unit ("GB"/"MB"/"TB"/"KB"), or None when unverified/unlimited."""
+        return self._capacity.unit
+
+    @property
+    def unit_basis(self) -> str:
+        """Which precedence tier won: explicit (title states it), inferred
+        (documented magnitude fallback), unverified (ambiguous, kept raw),
+        or unlimited."""
+        return self._capacity.basis
+
+    @property
+    def unit_confidence(self) -> str:
+        return self._capacity.confidence
+
+    @property
+    def unit_note(self) -> str:
+        """Provenance/assumption note: source text and cross-check outcome."""
+        return self._capacity.note
+
+    @property
+    def unverified_unit(self) -> bool:
+        """True when the unit could not be resolved: the raw value is retained
+        and the plan is excluded from data feasibility rather than guessed."""
+        return not self.unlimited and self._capacity.normalized_mb is None
 
     @property
     def usd_price(self) -> float | None:
@@ -102,32 +149,62 @@ class Plan:
 
     @property
     def data_gb(self) -> float:
-        """Total pool data in GB (0 if unlimited/unknown)."""
+        """The advertised amount in GB — the listing's own number (0 if unlimited).
+
+        For interpreted plans this is the title's stated figure ("30 GB" -> 30.0,
+        "1500 MB" -> 1.5), used for display and for `price_per_gb`. It is *not*
+        a byte count: the allowance the provider actually delivers, under the
+        provider convention (1 GB = 1024 MB), is `allowance_mb`, and that is
+        what feasibility is judged on. Unverified plans fall back to the raw
+        base-1000 rendering for display only.
+        """
         if self.unlimited:
             return 0.0
-        return self.capacity_mb / 1024.0
+        interp = self._capacity
+        if interp.value is None or interp.unit is None:
+            return float(units.advertised_gb(self.capacity_mb))
+        scale = {"GB": 1, "TB": 1000, "MB": Decimal(1) / 1000,
+                 "KB": Decimal(1) / 1000000}[interp.unit]
+        return float(interp.value * scale)
+
+    @property
+    def allowance_mb(self) -> Decimal | None:
+        """Normalized allowance in provider-convention MB (exact Decimal).
+
+        The data the provider delivers: advertised GB rescaled at 1024
+        ("30 GB" -> 30720 MB), advertised MB kept as-is ("1500 MB" -> 1500, never
+        1536). 0 for unlimited — callers must check `unlimited` first and never
+        treat that 0 as a finite pool. None when the unit is unverified: such
+        plans are excluded from data feasibility rather than guessed at. See
+        `units.py`.
+        """
+        if self.unlimited:
+            return Decimal(0)
+        return self._capacity.normalized_mb
 
     @property
     def daily_cap_gb(self) -> float | None:
-        """Per-day data cap in GB, for daily-refill plans (capacity_mb is the per-day amount)."""
+        """Per-day cap, the advertised number in GB, for daily-refill plans only."""
         if self.is_daily_refill():
-            return self.capacity_mb / 1024.0
+            return self.data_gb
         return None
+
+    @property
+    def daily_cap_mb(self) -> Decimal | None:
+        """Per-day cap in provider-convention MB (exact), for daily-refill plans only.
+
+        A plan advertised as 1.5 GB/day delivers 1536 MB/day; a 500 MB/day
+        package delivers 500 MB/day. None when the plan is not a daily refill,
+        is unlimited, or its unit is unverified.
+        """
+        if not self.is_daily_refill():
+            return None
+        if self.unlimited:
+            return None
+        return self._capacity.normalized_mb
 
     def is_daily_refill(self) -> bool:
         return self.data_cap_per == "day"
-
-    def effective_total_mb(self, days: int) -> int | None:
-        """Total data deliverable over `days` (None when unlimited).
-
-        Daily-refill plans deliver capacity_mb per day (so capacity_mb * days
-        over the period); pool plans deliver capacity_mb once for the validity.
-        """
-        if self.unlimited:
-            return None
-        if self.is_daily_refill():
-            return self.capacity_mb * max(days, 1)
-        return self.capacity_mb
 
     def price_in(self, currency: str, fx: Fx | None = None) -> tuple[float | None, bool]:
         """Price in the requested currency, and whether it is price-comparable.
@@ -148,6 +225,7 @@ class Plan:
         return None, False
 
     def price_per_gb(self, currency: str, fx: Fx | None = None) -> float | None:
+        """Price per *advertised* GB — the unit the provider markets the plan in."""
         price, ok = self.price_in(currency, fx)
         if not ok or price is None or self.unlimited or self.data_gb <= 0:
             return None
@@ -157,7 +235,10 @@ class Plan:
         if self.unlimited:
             return "Unlimited"
         per = "/day" if self.is_daily_refill() else ""
-        return _gb_label(self.capacity_mb) + per
+        interp = self._capacity
+        if interp.unit is None or interp.value is None:
+            return f"{self.capacity_mb} (unit unverified){per}"
+        return f"{interp.value:f} {interp.unit}{per}"
 
     def period_label(self) -> str:
         if self.period_days == 0:
@@ -167,7 +248,10 @@ class Plan:
     def data_cap_label(self) -> str:
         if not self.is_daily_refill():
             return ""
-        return f"up to {_gb_label(self.capacity_mb)}/day"
+        interp = self._capacity
+        if interp.unit is None or interp.value is None:
+            return f"up to {self.capacity_mb} (unit unverified)/day"
+        return f"up to {interp.value:f} {interp.unit}/day"
 
     def speed_label(self) -> str:
         parts: list[str] = []
@@ -229,6 +313,15 @@ class Leg:
         return self.days == 0 or self.country is None
 
     @property
+    def required_mb(self) -> Decimal:
+        """This leg's data requirement in provider-convention MB (exact).
+
+        `required_gb` is the same quantity in the GB the user entered; this is
+        what feasibility is compared against (see `units`).
+        """
+        return units.required_mb(self.required_gb)
+
+    @property
     def country_name(self) -> str:
         return self.country.name if self.country else "(transfer)"
 
@@ -286,6 +379,11 @@ class Trip:
         return sum(leg.required_gb for leg in self.legs)
 
     @property
+    def required_mb(self) -> Decimal:
+        """The trip's total requirement in provider-convention MB (exact Decimal)."""
+        return sum((leg.required_mb for leg in self.legs), Decimal(0))
+
+    @property
     def names(self) -> list[str]:
         return [leg.country.name for leg in self.legs if leg.country is not None]
 
@@ -328,6 +426,7 @@ class Trip:
             "total_days": self.total_days,
             "span_days": self.span_days,
             "required_gb": _gb(self.required_gb),
+            "required_mb": units.mb_number(self.required_mb),
         }
 
 
@@ -371,6 +470,20 @@ class StrategyPlan:
             "activation_day": self.activation_day,
             "cost": _gb(self.cost),
             "price_comparable": self.comparable,
+            # Provenance: the raw API value, the resolved unit and how it was
+            # resolved (explicit title unit / documented fallback / unverified),
+            # the advertised number, and the normalized allowance (provider
+            # convention) the feasibility check actually used. `allowance_mb`
+            # is None for unlimited plans and for plans whose unit is
+            # unverified.
+            "capacity_mb": self.plan.capacity_mb,
+            "capacity_unit": self.plan.capacity_unit,
+            "unit_basis": self.plan.unit_basis,
+            "unit_confidence": self.plan.unit_confidence,
+            "unit_note": self.plan.unit_note,
+            "advertised_gb": None if self.plan.unlimited else _gb(self.plan.data_gb),
+            "allowance_mb": None if (self.plan.unlimited or self.plan.unverified_unit)
+            else units.mb_number(self.plan.allowance_mb),
             "assumptions": list(self.assumptions),
             "url": self.url,
         }
