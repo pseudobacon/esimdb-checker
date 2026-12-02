@@ -152,7 +152,9 @@ def purchasable(plan: Plan) -> tuple[bool, list[str]]:
     return True, caveats
 
 
-def meets_data_need_for_days(plan: Plan, data_gb: float, days: int) -> bool:
+def meets_data_need_for_days(
+    plan: Plan, data_gb: float, days: int, daily_data_gb: float | None = None
+) -> bool:
     """Whether `plan` can deliver at least `data_gb` (GB) over `days`.
 
     `data_gb` is the *total* requirement in the same GB the user entered. Both
@@ -162,6 +164,18 @@ def meets_data_need_for_days(plan: Plan, data_gb: float, days: int) -> bool:
     `_data_feasible` gate; both read the same `Plan.allowance_mb` /
     `Plan.daily_cap_mb` interpretation. Plans whose unit could not be resolved
     (unverified) fail here rather than being guessed at.
+
+    Daily-cap plans are gated **per day**, not just in total — the engine's own
+    rule: its `_data_feasible` compares `daily_cap_mb` against the trip's daily
+    target, which is the worst day's requirement (charged days need exactly the
+    daily rate, transfer days less), so a refill plan's total allowance
+    (`cap × period`) is never a substitute. Pass `daily_data_gb` to enforce that
+    rule here. Without it the per-day requirement is the average `data_gb /
+    days`, which makes the total check equivalent to the per-day check only
+    when the need accrues uniformly across exactly `days` days; a concentrated
+    need over fewer days (or a `days` count taken from the plan's period
+    instead of the itinerary) can pass the total check while the daily cap is
+    still too small — callers with a trip in hand should pass the daily rate.
     """
     if plan.unlimited:
         return True
@@ -171,6 +185,10 @@ def meets_data_need_for_days(plan: Plan, data_gb: float, days: int) -> bool:
         per_day = plan.daily_cap_mb
         if per_day is None:
             return False
-        return per_day * max(days, 1) >= need_mb
+        if per_day * max(days, 1) < need_mb:
+            return False
+        if daily_data_gb is not None and per_day < units.required_mb(daily_data_gb):
+            return False
+        return True
     allowance = plan.allowance_mb
     return allowance is not None and allowance >= need_mb

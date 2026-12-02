@@ -5,6 +5,47 @@ the current-state snapshot is in [HANDOFF.md](HANDOFF.md).
 
 ---
 
+## 2026-12-02 — Audit: daily-refill feasibility is (and now provably stays) per-day
+
+Question: does the recommendation engine separately verify that a daily-cap plan's refill cap
+satisfies each itinerary day's individual requirement, or only an aggregate
+(`daily_cap_mb × active_days ≥ required_mb`, as `filters.meets_data_need_for_days` computes)?
+
+**Finding: yes, the engine already verifies per day — the aggregate never runs in it.**
+`_data_feasible` (recommend.py) takes the daily-refill branch *before* any total is computed:
+`cap >= units.required_mb(daily_target)`, where `daily_target` is the trip's per-day rate. The
+model's per-day requirement is uniform — every charged day needs exactly `daily_data_gb`,
+transfer days need `transfer_data × daily_data_gb` (less) — so that single comparison is a proof
+the cap meets *each* day, worst day included. Every recommendation path (local pick, whole-trip,
+hybrid, `_servable_scopes`) funnels through `_serves` → `_data_feasible`, and nowhere in the
+engine is `cap × period_days` formed for a refill plan: a refill plan's total is unbounded over
+its validity, the refill rate is the only binding constraint. The aggregate form exists only in
+`filters.meets_data_need_for_days`, which the engine does not call (it is the diagnostics/public
+helper).
+
+**The divergence hole.** The two "must never disagree" gates agree whenever the need accrues
+uniformly across exactly the days given (then `cap × days ≥ need` is algebraically
+`cap ≥ need/days`). They can disagree when a caller passes `days` that exceed the accrual window
+— e.g. the plan's 30-day period against a 5-day concentrated need of 10 GB: a 1 GB/day plan
+passes `meets_data_need_for_days(p, 10.0, 30)` (30720 ≥ 10240) although it cannot deliver 2 GB
+on any day. That is exactly the failure mode the gate exists to prevent, so the hole is closed:
+`meets_data_need_for_days` now takes an optional `daily_data_gb`; for daily-cap plans the
+per-day cap must cover it (aggregate check preserved), and without it the function keeps its
+previous average semantics, so no existing caller changes behavior. The engine's gate and the
+filter's docstrings now state the relationship explicitly (per-day is authoritative; the total
+is equivalent only under uniform accrual).
+
+**Tests (deterministic, offline).** `test_daily_cap_is_gated_per_day_not_in_total` (engine:
+5 days @ 2.0 GB/day; a 1 GB/day plan with 30 GB total is rejected, a 3 GB/day plan accepted,
+and both gates agree); `test_meets_data_need_enforces_the_daily_requirement_when_given`
+(filter: total-sufficient/daily-insufficient plan fails with `daily_data_gb=2.0`, passes with
+`1.0`, pool plans unaffected); `test_concentrated_usage_rejects_total_sufficient_daily_insufficient`
+(full `recommend`: the cheap daily-insufficient plan is filtered and counted, the 3 GB/day plan
+is recommended; with only the insufficient plan, no strategy is claimed). Suite 270 → **273
+passed**, ruff clean. Docs: ARCHITECTURE feasibility rule, HANDOFF invariant 12 extended.
+
+---
+
 ## 2026-12-02 — Unit resolution: the magnitude heuristic is unsafe; resolve the unit, not the size
 
 The provider convention from the entry below (1 GB = 1024 MB) is **unchanged and correct for
