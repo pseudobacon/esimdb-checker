@@ -5,6 +5,33 @@ the current-state snapshot is in [HANDOFF.md](HANDOFF.md).
 
 ---
 
+## 2026-12-02 — Merge: PR #1 into main (merge commit, history preserved)
+
+[PR #1](https://github.com/pseudobacon/esimdb-checker/pull/1) ("Performance, robustness, and
+provider data-unit handling") was merged into `main` with `git merge --no-ff` — **no squash, no
+force-push, source branch not deleted**. The three constituent commits, in order:
+
+1. `712b96d` — Performance and robustness pass: memoized plan filters, faster search paths, safer
+   HTTP fetch handling, snapshot provenance, `tests/test_robustness.py`.
+2. `066ca6b` — Data units: provider convention (1 GB = 1024 MB) applied through one module, unit
+   resolution by precedence (explicit source field → title-stated allowance → conservative
+   documented fallback), ambiguous values kept raw, marked `unverified`, excluded from both
+   feasibility gates and surfaced in the report/JSON with per-plan provenance.
+3. `5ee8a4f` — Per-day feasibility: audit confirmed the engine already gates daily-cap plans per
+   day (cap vs the trip's daily target, the worst day's requirement); `meets_data_need_for_days`
+   gained the optional `daily_data_gb` parameter so the filter cannot diverge from the engine on a
+   concentrated-usage itinerary; three new deterministic tests.
+
+**Merge verification.** Pre-merge: PR open and mergeable, base `main` / head
+`perf-robustness-pass`, head OID `5ee8a4f7379a2b0bd5e407a15b21a67fa32d21f4`, working tree clean,
+local branch identical to its upstream. Post-merge: merge commit
+`bab436242c234728206483139746427e12514fdc` on `main` (local and remote SHAs match after a plain
+`git push origin main`); GitHub marks the PR MERGED with that same merge commit; all three source
+commits reachable from `main`; `perf-robustness-pass` left intact at `5ee8a4f` on both local and
+remote; working tree clean. Test/lint state at the merge point: 273 passed, ruff clean.
+
+---
+
 ## 2026-12-02 — Audit: daily-refill feasibility is (and now provably stays) per-day
 
 Question: does the recommendation engine separately verify that a daily-cap plan's refill cap
