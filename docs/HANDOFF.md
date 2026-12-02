@@ -7,14 +7,12 @@ A snapshot of **where the code stands and what is unresolved**. Design rationale
 `docs/DEVELOPMENT-LOG.md` (newest first). This file is replaced in place as state changes; it is not
 a log, and session history does not belong here.
 
-Snapshot date: **2026-12-02**. Branch `perf-robustness-pass` at `066ca6b`, pushed and open as
-[PR #1](https://github.com/pseudobacon/esimdb-checker/pull/1) against `main` (do not merge
-without review). That branch carries the performance/robustness pass (`712b96d`) and the
-data-unit work — the provider-convention correction (1 GB = 1024 MB, exact `Decimal`) and the
-unit-resolution precedence (title-derived unit first, conservative fallback, ambiguous values
-marked unverified and excluded). The working tree additionally carries the daily-refill
-feasibility audit (per-day gate documented and pinned by tests; `meets_data_need_for_days`
-gained a `daily_data_gb` parameter), described in `docs/DEVELOPMENT-LOG.md`.
+Snapshot date: **2026-12-02**. **`main` is at `bab4362`** — the merge commit of
+[PR #1](https://github.com/pseudobacon/esimdb-checker/pull/1) (merged, not squashed), which brought
+in three commits: the performance/robustness pass (`712b96d`), the provider-convention data-unit
+correction with title-derived unit resolution (`066ca6b`), and the per-day gate for daily-cap plan
+feasibility (`5ee8a4f`). The source branch `perf-robustness-pass` was deliberately left intact at
+`5ee8a4f` (local and remote). Working tree clean; nothing uncommitted.
 
 ## Status
 
