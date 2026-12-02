@@ -5,6 +5,74 @@ the current-state snapshot is in [HANDOFF.md](HANDOFF.md).
 
 ---
 
+## 2026-12-03 — Audit: ambiguous data-unit plans; provider-listing evidence promotes four
+
+Question: for the 33 plans the live diagnostics surfaced as `unverified`, can the title,
+the provider page, or another public field establish the data unit and allowance — and may
+any of them be promoted from unverified to confirmed? Rule applied: promote only on
+**explicit, plan-specific evidence; never on magnitude alone**.
+
+**Inventory (2026-12-02 live cache, `asia-2026-remaining`).** 33 unverified plan IDs = 15
+unique listings in three patterns:
+
+1. **GigSky** — cap 3500, bare destination titles ("Asia Pacific", "China", …), no notes,
+   1-day pool plus 3/7/15-day daily-refill variants (same cap, distinct plan IDs).
+2. **GoMoWorld** — caps 1200/1700/2500, period 7, bare destination titles, boilerplate
+   activation note only.
+3. **Tripuck eSIM** — "<Dest> Pay-as-you-go", odd caps 3070–5450, period 0, $5.
+
+**Evidence check, per pattern.**
+
+- Folded API (the tool's only data source): no title states a unit (by definition), the
+  `notes` fields are empty or activation boilerplate, no structured unit field exists, and
+  no sibling plan anywhere on the five fetched pages shares one of the raw caps with an
+  explicit unit in its title (GigSky and GoMoWorld systematically use bare destination
+  names; Tripuck's 3,729 titled plans use clean base-1000 figures, none matching the
+  pay-as-you-go caps). In-page evidence: **none**.
+- **GigSky provider page** (gigsky.com, checked 2026-12-03): a client-rendered app; the
+  static HTML carries only i18n template strings for *unlimited*-plan throttling
+  ("Unlimited plans will slow after 2.5/3.5/5 GB per day…") — fair-use thresholds, not an
+  allowance statement for these capped plans. Plan data loads at runtime from an
+  undocumented third-party endpoint. **No explicit evidence; stays unverified.**
+- **Tripuck** (tripuck.com): behind a Cloudflare challenge for non-JS clients. **No
+  evidence obtainable; stays unverified.**
+- **GoMoWorld provider pages** (gomoworld.com destination pages, statically rendered):
+  each page lists the 7-day plan verbatim — China "1.2GB  7-day plan  €3.99", Indonesia
+  "1.7GB  7-day plan  €3.99", Taiwan "1.7GB  7-day plan  €3.99", Thailand "2.5GB  7-day
+  plan  €3.99". Each matches its API row on provider, title, raw cap (1200/1700/1700/2500),
+  period (7) and EUR price (3.99). **Explicit, plan-specific, corroborated — promoted.**
+
+**Implementation (commit `cadd9db`).** A documented provider-research tier in
+`units.py`: `PROVIDER_RESEARCH`, a frozen table of `ProviderResearch` entries keyed by
+exact `(provider_slug, title, capacity_mb, period_days)`; `interpret_capacity` gains
+optional `provider_slug`/`period_days` (called from `Plan.__post_init__`, which already
+holds both). A match returns a new basis **`researched`** with the source URL, fetch date
+and verbatim quote in `unit_note`; no match falls through to the existing fallback /
+unverified tiers unchanged. No recommendation-engine logic was touched — the audit found
+no engine defect; the engine already excludes unverified plans correctly. `models.py`
+`unit_basis` docs updated. Deliberately not done: scraping provider pages in the
+pipeline (out of scope for a read-only folded-API client; the evidence is static, cited,
+and re-checkable by hand — drop an entry if a listing changes).
+
+**Tests.** `tests/test_provider_research.py` (15 tests, fully offline): the four GoMoWorld
+promotions at unit level; negative cases proving the tier never fires without an exact
+match (missing/different provider slug, wrong period, wrong title/cap, period 0);
+evidence-auditability checks on the table; an end-to-end fixture shaped like the observed
+rows (GoMoWorld + GigSky + Tripuck patterns, boilerplate note, daily-refill variants,
+pay-as-you-go) asserting the researched plan is recommended and the other two patterns
+stay in `unverified_unit_excluded`. `build_plan_entry` in conftest gained a
+`pay_as_you_go` flag. Suite: **288 passed**, ruff clean.
+
+**Live verification (warm cache, 2026-12-03).** `unverified_unit_excluded_total` 33 →
+**29**; all four GoMoWorld 7-day plans resolve `basis=researched`, GB, values
+1.2/1.7/1.7/2.5, `allowance_mb` 1228.8/1740.8/1740.8/2560.0 (1024 rescale); the other
+GoMoWorld listings (clean multiples of 1000) are untouched by the tier (still
+`inferred`). The 29 remaining — 24 GigSky cap-3500 variants + 5 Tripuck pay-as-you-go —
+are **genuinely unresolvable** from any explicit public source reachable without
+client-side rendering or bypassing a bot challenge.
+
+---
+
 ## 2026-12-02 — Merge: PR #1 into main (merge commit, history preserved)
 
 [PR #1](https://github.com/pseudobacon/esimdb-checker/pull/1) ("Performance, robustness, and

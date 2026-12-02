@@ -7,7 +7,11 @@ A snapshot of **where the code stands and what is unresolved**. Design rationale
 `docs/DEVELOPMENT-LOG.md` (newest first). This file is replaced in place as state changes; it is not
 a log, and session history does not belong here.
 
-Snapshot date: **2026-12-02**. **`main` is at `bab4362`** — the merge commit of
+Snapshot date: **2026-12-03**. **`main` is at `cadd9db`** — the ambiguous-data-unit audit:
+the four GoMoWorld 7-day plans were promoted through a documented, auditable provider-listing
+evidence tier (new basis `researched`), and the remaining 29 ambiguous plans (GigSky cap-3500
+daily variants, Tripuck pay-as-you-go) were determined genuinely unresolvable and stay
+unverified. Before that: merge commit `bab4362` of
 [PR #1](https://github.com/pseudobacon/esimdb-checker/pull/1) (merged, not squashed), which brought
 in three commits: the performance/robustness pass (`712b96d`), the provider-convention data-unit
 correction with title-derived unit resolution (`066ca6b`), and the per-day gate for daily-cap plan
@@ -16,9 +20,11 @@ feasibility (`5ee8a4f`). The source branch `perf-robustness-pass` was deliberate
 
 ## Status
 
-- `uv run pytest -p no:cacheprovider` → **273 passed**. `uv run ruff check .` → **clean**. Warm-cache
-  `recommend` on a real four-leg itinerary is **~1.5 s**; a cold-cache run was re-verified today
-  (recommendation unchanged: hybrid, 3 plans, £11.01; Simvito 1 GB/day/30d whole-trip £11.83).
+- `uv run pytest -p no:cacheprovider` → **288 passed** (273 + 15 provider-research
+  fixtures). `uv run ruff check .` → **clean**. Warm-cache
+  `recommend` on a real four-leg itinerary is **~1.5 s**; a cold-cache run was re-verified
+  2026-12-02 (recommendation unchanged: hybrid, 3 plans, £11.01; Simvito 1 GB/day/30d
+  whole-trip £11.83).
 - The suite takes **~95 s wall-clock while using ~5–7 s of CPU** under load. That is slow, **not
   hung**: the time belongs to `tests/test_wizard_tui.py`, whose Textual pilot waits in real time on
   `pilot.pause()` — ~3–4 s per test, ~90 s of the total. Allow 2–3 minutes before concluding a run
@@ -124,7 +130,13 @@ Each has a longer argument in [ARCHITECTURE.md §4](ARCHITECTURE.md) and dated e
     (`units.interpret_capacity`): (1) an explicit source unit field if one ever exists; (2) the
     allowance stated in the plan title ("30 GB", "1.5GB", "500 MB", "1 GB/day"), authoritative for
     unit and value, with the raw `capacity_mb` preserved and cross-checked — a mismatch is flagged
-    in `unit_note`, not resolved silently; (3) only when the title carries no quantity: below 1000
+    in `unit_note`, not resolved silently; (3) a documented provider-research lookup
+    (`units.PROVIDER_RESEARCH`) when the title carries no quantity: an exact
+    (provider, title, capacity, period) match to a plan whose provider's own public listing
+    states the allowance verbatim — each entry records the source URL, the date fetched, and
+    the listing line (current entries: GoMoWorld's four 7-day single-country plans, verified
+    2026-12-03) — never on magnitude alone; (4) only when the title carries no quantity and no
+    research entry matches: below 1000
     → MB, whole multiple of 1000 → GB, else **unverified** — kept raw, excluded from data
     feasibility, and surfaced in the report (`unverified_unit_excluded`), never guessed. Both
     feasibility gates (the engine's `_data_feasible` and `filters.meets_data_need_for_days`) read
@@ -134,7 +146,7 @@ Each has a longer argument in [ARCHITECTURE.md §4](ARCHITECTURE.md) and dated e
     exactly the daily rate, transfer days less), so `cap × period_days` can never substitute; the
     filter enforces the same rule via its `daily_data_gb` parameter (its total-only form is
     equivalent only when the need accrues uniformly across exactly the days given). JSON records per plan: raw value, unit, basis (`explicit`/`inferred`/
-    `unverified`), confidence, note. The history here matters: one gate used 1024 while labels and
+    `researched`/`unverified`), confidence, note. The history here matters: one gate used 1024 while labels and
     the other gate used 1000, a follow-up made *everything* 1000, and a later magnitude heuristic
     silently rescaled ambiguous values of 1000+ into GB — each was wrong in its own way. `tests/
     test_data_units.py` pins the precedence, the convention, and the two-gate agreement so none of

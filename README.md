@@ -446,7 +446,13 @@ resolves the unit by precedence, in `src/esimdb_checker/units.py`:
 2. **The title's stated allowance** — the plan name is the listing's display string ("30 GB",
    "1.5GB", "500 MB", "1 GB/day") and, when it states a quantity, is authoritative. The raw
    `capacity_mb` is preserved and cross-checked; a mismatch is flagged, not silently resolved.
-3. **A conservative fallback** — only when the title carries no quantity: below 1000 is read as MB,
+3. **Documented provider research** — only when the title carries no quantity: an exact
+   (provider, title, raw capacity, period) match in `units.PROVIDER_RESEARCH`, a curated table of plans
+   whose provider's own public listing states the allowance for that exact plan. Each entry records the
+   source URL, the date fetched, and the verbatim listing line, so the promotion stays auditable;
+   magnitude alone never justifies an entry.
+4. **A conservative fallback** — only when the title carries no quantity and no research entry
+   matches: below 1000 is read as MB,
    a whole multiple of 1000 as GB, and anything else (e.g. a bare `1500`) is **genuinely ambiguous** —
    it is kept raw, marked unverified, and excluded from the recommendation rather than guessed.
 
@@ -456,7 +462,7 @@ package as **1500 MB** (never 1536), and a 1.5 GB/day requirement as **1536 MB/d
 the provider-advertised allowance exactly as listed ("30 GB", "1500 MB"), so "28 GB needed" against
 a plan sold as "30 GB" is a like-for-like comparison with 2 GB (2048 MB) to spare. The JSON output
 records, per plan, the raw value, the resolved unit, how it was resolved (`explicit` / `inferred` /
-`unverified`), its confidence, and the normalized allowance. This is an assumption about the units
+`researched` / `unverified`), its confidence, and the normalized allowance. This is an assumption about the units
 providers advertise, not a guarantee of what a carrier bills or what your device can use.
 
 `--budget` is read in the trip's own currency — for `--itinerary`, the currency saved in the

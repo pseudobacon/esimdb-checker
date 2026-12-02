@@ -58,7 +58,14 @@ Notes:
      authoritative for both unit and advertised value. The raw `capacity_mb` is
      preserved and cross-checked (`units.interpret_capacity`); a mismatch is flagged in
      the plan's `unit_note`, never resolved silently.
-  3. **Conservative fallback** — only when the title carries no quantity: below 1000 is
+  3. **Documented provider research** — only when the title carries no quantity: an
+    exact (provider, title, raw capacity, period) match in `units.PROVIDER_RESEARCH`, a
+    curated table of plans whose provider's own public listing states the allowance for
+    that exact plan. Each entry records the source URL, the date fetched, and the
+    verbatim listing line, so the promotion stays auditable; magnitude alone never
+    justifies an entry (basis: `researched`).
+ 4. **Conservative fallback** — only when the title carries no quantity and no research
+    entry matches: below 1000 is
      read as MB, a whole multiple of 1000 as GB, and anything else (a bare `1500`) is
      genuinely ambiguous — retained raw, marked `unverified`, and excluded from data
      feasibility rather than guessed.
