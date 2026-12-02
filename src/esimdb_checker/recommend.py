@@ -261,6 +261,12 @@ class RecommendationEngine:
         Must stay in lockstep with `filters.meets_data_need_for_days` — they
         share the same unit policy on purpose. Plans whose unit is unverified
         are not feasible: the raw value is retained, never guessed.
+
+        Daily-cap plans are verified **per day**, not in total: the refill cap
+        must cover `daily_target` — the trip's worst day (charged days need
+        exactly the daily rate, transfer days less) — and no aggregate such as
+        `cap × period_days` can substitute for it. Pool plans are verified
+        against the sum of the legs' needs instead.
         """
         if plan.unlimited:
             return True
